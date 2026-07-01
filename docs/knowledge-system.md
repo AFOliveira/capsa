@@ -40,7 +40,7 @@ An embedding server turns text into vectors. Capsa stores those vectors; semanti
 File formats:
 
 ```bash
-capsa --db-path knowledge.db txt notes.md --tag project-x --category notes
+capsa --db-path knowledge.db txt notes.md --tag project-x --category notes --allow afonso
 capsa --db-path knowledge.db pdf paper.pdf --tag research --access company
 capsa --db-path knowledge.db pptx deck.pptx --category slides
 capsa --db-path knowledge.db xls data.xlsx --category spreadsheet
@@ -50,10 +50,10 @@ capsa --db-path knowledge.db yt VIDEO_ID --tag video
 Code:
 
 ```bash
-capsa --db-path knowledge.db code ./src --tag code --category backend
+capsa --db-path knowledge.db code ./src --tag code --category backend --allow afonso@nekko.ai
 ```
 
-Code ingestion stores one code file per document. Metadata includes path, language, source/source_type, tags, and category. The indexed text includes a small file/language header plus the raw code. Semantic search works over identifiers, comments, strings, and nearby implementation context.
+Code ingestion stores one code file per document. Metadata includes path, language, source/source_type, tags, category, and optional `allowed_people`. The indexed text includes a small file/language header plus the raw code. Semantic search works over identifiers, comments, strings, and nearby implementation context.
 
 URL:
 
@@ -69,10 +69,12 @@ Meeting transcript:
 capsa --db-path knowledge.db meeting ./meeting.txt \
   --title "Design review" \
   --date 2026-07-01 \
-  --participant alice@example.com \
-  --participant bob@example.com \
+  --participant alice@nekko.ai \
+  --participant bob@nekko.ai \
   --tag meeting \
-  --access company
+  --access company \
+  --allow alice \
+  --allow bob
 ```
 
 Capsa does not record audio. Use a recorder/transcriber first, then ingest the transcript.
@@ -94,7 +96,7 @@ capsa --db-path knowledge.db tags
 Set category or add tags:
 
 ```bash
-capsa --db-path knowledge.db categorize 42 --category api --tag rust --tag mcp
+capsa --db-path knowledge.db categorize 42 --category api --tag rust --tag mcp --allow afonso
 ```
 
 Replace metadata:
@@ -113,41 +115,42 @@ Metadata-only updates do not re-embed content. Deleting uses the existing foreig
 
 ## MCP
 
-Read-only server:
+Read-only server behind a Google/OIDC auth proxy:
 
 ```bash
-capsa --db-path knowledge.db serve --bind 127.0.0.1:10080
-```
-
-Read-write server:
-
-```bash
-CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
-capsa --db-path knowledge.db serve --rw \
-  --write-token-env CAPSA_WRITE_TOKEN \
+capsa --db-path knowledge.db serve \
+  --trusted-auth-header X-Auth-Request-Email \
   --bind 127.0.0.1:10080
 ```
 
-Google/OIDC behind an auth proxy:
+Read-write server behind a Google/OIDC auth proxy:
 
 ```bash
 CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
 capsa --db-path knowledge.db serve --rw \
   --trusted-auth-header X-Auth-Request-Email \
-  --allowed-email-domain nekko.ai \
   --write-token-env CAPSA_WRITE_TOKEN \
   --bind 127.0.0.1:10080
 ```
 
-In this mode an upstream proxy such as oauth2-proxy verifies Google login with
+Capsa defaults to `--allowed-email-domain nekko.ai` for MCP serving. In this
+mode an upstream proxy such as oauth2-proxy verifies Google login with
 `openid email profile`, enforces the Google Workspace domain, and injects the
 verified email header. Capsa never receives OAuth access tokens or refresh
 tokens, and MCP tool payloads do not need to include an email.
 
+Unsafe local/dev mode, only when no auth proxy is present:
+
+```bash
+capsa --db-path knowledge.db serve --trust-tool-actor-email
+```
+
 Metadata-only MCP:
 
 ```bash
-capsa --db-path knowledge.db serve --metadata-only
+capsa --db-path knowledge.db serve \
+  --trusted-auth-header X-Auth-Request-Email \
+  --metadata-only
 ```
 
 MCP tools:
@@ -157,8 +160,13 @@ MCP tools:
 
 MCP privacy policy:
 
-- `access: "public"` is visible to everyone.
-- `access: "company"` and `access: "private"` require an authenticated email matching `--allowed-email-domain`.
+- MCP serving defaults to Nekko-only access with `--allowed-email-domain nekko.ai`.
+- `access: "public"` is visible to authenticated Nekko users, not the open internet.
+- `access: "company"` is also visible to authenticated Nekko users.
+- `access: "private"` is hidden unless `allowed_people` lists the caller.
+- Unknown `access` values are hidden.
+- `allowed_people`, `allowed_users`, or `owners` metadata narrows access to specific people.
+- CLI `--allow afonso` stores `afonso@nekko.ai`; full emails are also accepted.
 - `--trusted-auth-header` makes that email come from a trusted HTTP header set by an auth proxy.
 - Tool-supplied `actor_email` is ignored by default. `--trust-tool-actor-email` exists only for unsafe local/dev testing.
 - Write tools also require `write_token` when `--write-token-env` is configured.

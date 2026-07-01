@@ -28,6 +28,7 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static MCP_POLICY: OnceLock<McpPolicy> = OnceLock::new();
 const MAX_INGEST_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_URL_INGEST_BYTES: usize = MAX_INGEST_FILE_SIZE_BYTES as usize;
+const DEFAULT_MCP_EMAIL_DOMAIN: &str = "nekko.ai";
 
 #[derive(Debug, Clone)]
 struct McpPolicy {
@@ -65,7 +66,22 @@ fn normalize_email(raw: &str) -> Option<String> {
     if email.is_empty() || !email.contains('@') {
         return None;
     }
-    Some(email.to_string())
+    Some(email.to_ascii_lowercase())
+}
+
+fn normalize_acl_email(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.contains('@') {
+        return normalize_email(value);
+    }
+    Some(format!(
+        "{}@{}",
+        value.to_ascii_lowercase(),
+        DEFAULT_MCP_EMAIL_DOMAIN
+    ))
 }
 
 fn email_matches_domain(email: &str, domain: &str) -> bool {
@@ -73,6 +89,22 @@ fn email_matches_domain(email: &str, domain: &str) -> bool {
         .rsplit_once('@')
         .map(|(_, actual)| actual.eq_ignore_ascii_case(domain.trim_start_matches('@')))
         .unwrap_or(false)
+}
+
+fn metadata_allowed_people(metadata: &serde_json::Value) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    for key in ["allowed_people", "allowed_users", "owners"] {
+        if let Some(values) = metadata.get(key).and_then(serde_json::Value::as_array) {
+            for email in values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(normalize_acl_email)
+            {
+                allowed.insert(email);
+            }
+        }
+    }
+    allowed
 }
 
 impl McpPolicy {
@@ -105,14 +137,27 @@ impl McpPolicy {
     }
 
     fn read_allowed(&self, metadata: &serde_json::Value, actor_email: Option<&str>) -> bool {
+        if !self.actor_allowed(actor_email) {
+            return false;
+        }
+
+        let allowed_people = metadata_allowed_people(metadata);
+        if !allowed_people.is_empty() {
+            let Some(actor_email) = actor_email.and_then(normalize_email) else {
+                return false;
+            };
+            return allowed_people.contains(&actor_email);
+        }
+
         let access = metadata
             .get("access")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("public");
         match access {
             "public" => true,
-            "company" | "private" => self.actor_allowed(actor_email),
-            _ => self.actor_allowed(actor_email),
+            "company" => true,
+            "private" => false,
+            _ => false,
         }
     }
 
@@ -176,6 +221,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Pptx {
         #[arg(help = "Path to the PPTX file")]
@@ -195,6 +243,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Txt {
         #[arg(help = "Path to the plain text file")]
@@ -211,6 +262,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Xls {
         #[arg(help = "Path to the spreadsheet file (.xls, .xlsx, .ods)")]
@@ -227,6 +281,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Code {
         #[arg(help = "Path to a code file or directory of code files")]
@@ -243,6 +300,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Url {
         #[arg(help = "HTTP or HTTPS URL to fetch and index")]
@@ -259,6 +319,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Meeting {
         #[arg(help = "Path to a meeting transcript text file")]
@@ -284,6 +347,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Yt {
         #[arg(help = "YouTube video ID or URL")]
@@ -300,6 +366,9 @@ enum Commands {
 
         #[arg(long, help = "Access label, for example public, company, or private")]
         access: Option<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     Ask {
         #[arg(help = "Query string")]
@@ -326,8 +395,12 @@ enum Commands {
         #[arg(long, help = "Enable write access (exposes the ingest MCP tool)")]
         rw: bool,
 
-        #[arg(long, help = "Require authenticated MCP users to be in this email domain")]
-        allowed_email_domain: Option<String>,
+        #[arg(
+            long,
+            default_value = "nekko.ai",
+            help = "Require authenticated MCP users to be in this email domain"
+        )]
+        allowed_email_domain: String,
 
         #[arg(
             long,
@@ -378,6 +451,9 @@ enum Commands {
 
         #[arg(long = "tag", help = "Tag to add; can be repeated")]
         tags: Vec<String>,
+
+        #[arg(long = "allow", help = "Nekko email allowed to read; can be repeated")]
+        allowed_people: Vec<String>,
     },
     /// Delete an indexed document and its embedding rows.
     Delete {
@@ -770,17 +846,20 @@ struct MetadataOptions {
     tags: Vec<String>,
     category: Option<String>,
     access: Option<String>,
+    allowed_people: Vec<String>,
 }
 
 fn metadata_options(
     tags: Vec<String>,
     category: Option<String>,
     access: Option<String>,
+    allowed_people: Vec<String>,
 ) -> MetadataOptions {
     MetadataOptions {
         tags,
         category,
         access,
+        allowed_people,
     }
 }
 
@@ -846,6 +925,36 @@ fn apply_metadata_options(
 
     if let Some(access) = options.access.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         base_obj.insert("access".to_string(), access.into());
+    }
+
+    if !options.allowed_people.is_empty() {
+        let mut allowed_people = BTreeSet::new();
+        if let Some(existing) = base_obj
+            .get("allowed_people")
+            .and_then(serde_json::Value::as_array)
+        {
+            for email in existing
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(normalize_acl_email)
+            {
+                allowed_people.insert(email);
+            }
+        }
+        for email in &options.allowed_people {
+            if let Some(email) = normalize_acl_email(email) {
+                allowed_people.insert(email);
+            }
+        }
+        base_obj.insert(
+            "allowed_people".to_string(),
+            serde_json::Value::Array(
+                allowed_people
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
     }
 
     Ok(())
@@ -2517,6 +2626,7 @@ async fn categorize_document(
     doc_id: i64,
     category: Option<String>,
     tags: Vec<String>,
+    allowed_people: Vec<String>,
 ) -> Result<()> {
     let Some(conn) = open_vector_admin().await? else {
         anyhow::bail!("No vector database metadata found");
@@ -2533,6 +2643,7 @@ async fn categorize_document(
             tags,
             category,
             access: None,
+            allowed_people,
         },
     )?;
     let updated = conn.update_metadata(doc_id, metadata).await?;
@@ -2560,14 +2671,17 @@ async fn delete_document(doc_id: i64) -> Result<()> {
 async fn run_serve(
     bind: String,
     rw: bool,
-    allowed_email_domain: Option<String>,
+    allowed_email_domain: String,
     trusted_auth_header: Option<String>,
     trust_tool_actor_email: bool,
     write_token_env: Option<String>,
     metadata_only: bool,
 ) -> Result<()> {
     let allowed_email_domain = allowed_email_domain
-        .map(|domain| domain.trim().trim_start_matches('@').to_string())
+        .trim()
+        .trim_start_matches('@')
+        .to_string();
+    let allowed_email_domain = Some(allowed_email_domain)
         .filter(|domain| !domain.is_empty());
     let trusted_auth_header = trusted_auth_header
         .map(|header| header.trim().to_string())
@@ -3009,8 +3123,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_pdf_document(path, metadata_json, metadata_options(tags, category, access)).await?;
+            add_pdf_document(
+                path,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Pptx {
             path,
@@ -3018,8 +3138,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_pptx_document(path, metadata_json, metadata_options(tags, category, access)).await?;
+            add_pptx_document(
+                path,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Txt {
             path,
@@ -3027,8 +3153,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_txt_document(path, metadata_json, metadata_options(tags, category, access)).await?;
+            add_txt_document(
+                path,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Xls {
             path,
@@ -3036,8 +3168,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_xls_document(path, metadata_json, metadata_options(tags, category, access)).await?;
+            add_xls_document(
+                path,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Code {
             path,
@@ -3045,9 +3183,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_code_documents(path, metadata_json, metadata_options(tags, category, access))
-                .await?;
+            add_code_documents(
+                path,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Url {
             url,
@@ -3055,8 +3198,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_url_document(url, metadata_json, metadata_options(tags, category, access)).await?;
+            add_url_document(
+                url,
+                metadata_json,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Meeting {
             path,
@@ -3067,6 +3216,7 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
             add_meeting_document(
                 path,
@@ -3074,7 +3224,7 @@ async fn main() -> Result<()> {
                 date,
                 participants,
                 metadata_json,
-                metadata_options(tags, category, access),
+                metadata_options(tags, category, access, allowed_people),
             )
             .await?;
         }
@@ -3084,8 +3234,14 @@ async fn main() -> Result<()> {
             tags,
             category,
             access,
+            allowed_people,
         } => {
-            add_yt_document(id_or_url, lang, metadata_options(tags, category, access)).await?;
+            add_yt_document(
+                id_or_url,
+                lang,
+                metadata_options(tags, category, access, allowed_people),
+            )
+            .await?;
         }
         Commands::Ask {
             query,
@@ -3130,8 +3286,9 @@ async fn main() -> Result<()> {
             doc_id,
             category,
             tags,
+            allowed_people,
         } => {
-            categorize_document(doc_id, category, tags).await?;
+            categorize_document(doc_id, category, tags, allowed_people).await?;
         }
         Commands::Delete { doc_id } => {
             delete_document(doc_id).await?;

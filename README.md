@@ -113,10 +113,10 @@ docker run -p 9000:80 ghcr.io/huggingface/text-embeddings-inference:cpu-latest \
 **Index documents:**
 ```bash
 capsa pdf paper.pdf
-capsa txt notes.md --tag project-x --category notes
-capsa code ./src --tag code --category backend
+capsa txt notes.md --tag project-x --category notes --allow afonso
+capsa code ./src --tag code --category backend --allow afonso@nekko.ai
 capsa url https://example.com/page --tag web
-capsa meeting transcript.txt --title "Design review" --tag meeting
+capsa meeting transcript.txt --title "Design review" --tag meeting --allow afonso
 capsa yt dQw4w9WgXcQ
 capsa yt --lang es VIDEO_ID
 ```
@@ -131,7 +131,7 @@ capsa ask -d -k 20 "detailed query"
 ```bash
 capsa list
 capsa tags
-capsa categorize 42 --category api --tag rust
+capsa categorize 42 --category api --tag rust --allow afonso
 capsa update-metadata 42 metadata.json
 capsa delete 42
 ```
@@ -141,9 +141,9 @@ capsa delete 42
 CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
 capsa serve --rw \
   --trusted-auth-header X-Auth-Request-Email \
-  --allowed-email-domain nekko.ai \
   --write-token-env CAPSA_WRITE_TOKEN
 ```
+MCP serving defaults to `nekko.ai`; use `--allow afonso` on ingest or categorize commands to restrict a document to specific Nekko users.
 
 For code storage, URL ingestion, meeting transcript ingestion, MCP privacy, and delete/update behavior, see [`docs/knowledge-system.md`](docs/knowledge-system.md).
 
