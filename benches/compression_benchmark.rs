@@ -1,4 +1,4 @@
-use capsa::vectordb::VectorDatabase;
+use capsa::{executor::Executor, vectordb::VectorDatabase};
 use serde_json::json;
 use std::time::Instant;
 
@@ -14,7 +14,7 @@ fn add_offsets(embeddings: Vec<Vec<f32>>) -> Vec<(Vec<f32>, usize, usize)> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== LZ4 Compression Benchmark ===\n");
 
-    let db = VectorDatabase::new(":memory:", 384).await?;
+    let db = VectorDatabase::new(":memory:", 384, Executor::sequential()).await?;
     let conn = db.connect().await?;
 
     let embedding = vec![0.1f32; 384];

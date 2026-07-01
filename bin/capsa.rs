@@ -118,7 +118,10 @@ impl McpPolicy {
 
     fn request_actor_email(&self, tool_actor_email: Option<&str>) -> Option<String> {
         if self.trusted_auth_header.is_some() {
-            return MCP_AUTH_EMAIL.try_with(|email| email.clone()).ok().flatten();
+            return MCP_AUTH_EMAIL
+                .try_with(|email| email.clone())
+                .ok()
+                .flatten();
         }
         if self.trust_tool_actor_email {
             return tool_actor_email.and_then(normalize_email);
@@ -289,7 +292,10 @@ enum Commands {
         #[arg(help = "Path to a code file or directory of code files")]
         path: PathBuf,
 
-        #[arg(long, help = "Path to a JSON object merged into each document metadata")]
+        #[arg(
+            long,
+            help = "Path to a JSON object merged into each document metadata"
+        )]
         metadata_json: Option<PathBuf>,
 
         #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
@@ -330,7 +336,10 @@ enum Commands {
         #[arg(long, help = "Meeting title to store in metadata")]
         title: Option<String>,
 
-        #[arg(long, help = "Meeting date to store in metadata, preferably YYYY-MM-DD")]
+        #[arg(
+            long,
+            help = "Meeting date to store in metadata, preferably YYYY-MM-DD"
+        )]
         date: Option<String>,
 
         #[arg(long = "participant", help = "Participant to add; can be repeated")]
@@ -420,12 +429,20 @@ enum Commands {
         )]
         write_token_env: Option<String>,
 
-        #[arg(long, help = "Hide raw chunks and full document content from MCP responses")]
+        #[arg(
+            long,
+            help = "Hide raw chunks and full document content from MCP responses"
+        )]
         metadata_only: bool,
     },
     /// List indexed documents without decompressing their content.
     List {
-        #[arg(short = 'n', long, default_value = "50", help = "Maximum records to list")]
+        #[arg(
+            short = 'n',
+            long,
+            default_value = "50",
+            help = "Maximum records to list"
+        )]
         limit: usize,
 
         #[arg(long, default_value = "0", help = "Offset into the document list")]
@@ -919,11 +936,21 @@ fn apply_metadata_options(
         );
     }
 
-    if let Some(category) = options.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(category) = options
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         base_obj.insert("category".to_string(), category.into());
     }
 
-    if let Some(access) = options.access.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(access) = options
+        .access
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         base_obj.insert("access".to_string(), access.into());
     }
 
@@ -964,7 +991,7 @@ async fn enqueue_document(source: &str, metadata: &serde_json::Value, text: &str
     let config = CONFIG.get().expect("Config not initialized");
     let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
     let conn = queue.connect().await?;
-    conn.enqueue(source, metadata, text).await
+    Ok(conn.enqueue(source, metadata, text).await?)
 }
 
 fn extract_video_id(id_or_url: &str) -> Result<String> {
@@ -981,25 +1008,21 @@ fn extract_video_id(id_or_url: &str) -> Result<String> {
         return Ok(id_or_url[start..end].to_string());
     }
 
-    if id_or_url.contains("youtu.be/") {
-        if let Some(slash_pos) = id_or_url.rfind('/') {
-            let start = slash_pos + 1;
-            let end = id_or_url[start..]
-                .find('?')
-                .map(|pos| start + pos)
-                .unwrap_or(id_or_url.len());
-            return Ok(id_or_url[start..end].to_string());
-        }
+    if id_or_url.contains("youtu.be/")
+        && let Some(slash_pos) = id_or_url.rfind('/')
+    {
+        let start = slash_pos + 1;
+        let end = id_or_url[start..]
+            .find('?')
+            .map(|pos| start + pos)
+            .unwrap_or(id_or_url.len());
+        return Ok(id_or_url[start..end].to_string());
     }
 
     anyhow::bail!("Could not extract video ID from: {}", id_or_url);
 }
 
-async fn add_yt_document(
-    id_or_url: String,
-    lang: String,
-    options: MetadataOptions,
-) -> Result<()> {
+async fn add_yt_document(id_or_url: String, lang: String, options: MetadataOptions) -> Result<()> {
     println!("================================================================================");
     println!("YOUTUBE TRANSCRIPT INGESTION SYSTEM");
     println!("================================================================================");
@@ -1181,7 +1204,11 @@ async fn add_txt_document(
 }
 
 fn code_language(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+    {
         "rs" => "rust",
         "py" => "python",
         "js" | "mjs" | "cjs" => "javascript",
@@ -1224,7 +1251,9 @@ fn is_code_file(path: &Path) -> bool {
     }
 
     matches!(
-        path.extension().and_then(|e| e.to_str()).unwrap_or_default(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default(),
         "rs" | "py"
             | "js"
             | "mjs"
@@ -1270,7 +1299,9 @@ fn is_code_file(path: &Path) -> bool {
 
 fn is_skipped_code_dir(path: &Path) -> bool {
     matches!(
-        path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default(),
         ".git"
             | ".hg"
             | ".svn"
@@ -1537,8 +1568,14 @@ async fn add_url_document(
 
     let text = format!(
         "URL: {}\nTitle: {}\nContent-Type: {}\n\n{}",
-        metadata.get("url").and_then(serde_json::Value::as_str).unwrap_or(""),
-        metadata.get("title").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        metadata
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
         metadata
             .get("content_type")
             .and_then(serde_json::Value::as_str)
@@ -1550,7 +1587,10 @@ async fn add_url_document(
     let queue_id = enqueue_document(
         &format!(
             "url:{}",
-            metadata.get("url").and_then(serde_json::Value::as_str).unwrap_or("")
+            metadata
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
         ),
         &metadata,
         &text,
@@ -1630,8 +1670,14 @@ async fn add_meeting_document(
 
     let text = format!(
         "Meeting: {}\nDate: {}\nParticipants: {}\n\n{}",
-        metadata.get("title").and_then(serde_json::Value::as_str).unwrap_or(""),
-        metadata.get("date").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        metadata
+            .get("date")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
         metadata
             .get("participants")
             .and_then(serde_json::Value::as_array)
@@ -1888,10 +1934,10 @@ async fn ask_query(query: String, show_distance: bool, top_k: usize) -> Result<(
                     chunk_end - chunk_start
                 );
 
-                if !doc_cache.contains(doc_id) {
-                    if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
-                        doc_cache.put(*doc_id, content);
-                    }
+                if !doc_cache.contains(doc_id)
+                    && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
+                {
+                    doc_cache.put(*doc_id, content);
                 }
                 if let Some(content) = doc_cache.get(doc_id) {
                     let start = *chunk_start as usize;
@@ -1939,10 +1985,10 @@ async fn ask_query(query: String, show_distance: bool, top_k: usize) -> Result<(
                     chunk_end - chunk_start
                 );
 
-                if !doc_cache.contains(doc_id) {
-                    if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
-                        doc_cache.put(*doc_id, content);
-                    }
+                if !doc_cache.contains(doc_id)
+                    && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
+                {
+                    doc_cache.put(*doc_id, content);
                 }
                 if let Some(content) = doc_cache.get(doc_id) {
                     let start = *chunk_start as usize;
@@ -2086,23 +2132,29 @@ async fn require_trusted_auth_header(
     let raw_email = value.to_str().map_err(|_| {
         (
             axum::http::StatusCode::UNAUTHORIZED,
-            format!("trusted auth header is not valid UTF-8: {}", auth.header_name),
+            format!(
+                "trusted auth header is not valid UTF-8: {}",
+                auth.header_name
+            ),
         )
     })?;
     let Some(email) = normalize_email(raw_email) else {
         return Err((
             axum::http::StatusCode::UNAUTHORIZED,
-            format!("trusted auth header is not a valid email: {}", auth.header_name),
+            format!(
+                "trusted auth header is not a valid email: {}",
+                auth.header_name
+            ),
         ));
     };
 
-    if let Some(domain) = auth.allowed_email_domain.as_deref() {
-        if !email_matches_domain(&email, domain) {
-            return Err((
-                axum::http::StatusCode::FORBIDDEN,
-                "email domain is not allowed".to_string(),
-            ));
-        }
+    if let Some(domain) = auth.allowed_email_domain.as_deref()
+        && !email_matches_domain(&email, domain)
+    {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            "email domain is not allowed".to_string(),
+        ));
     }
 
     MCP_AUTH_EMAIL
@@ -2110,10 +2162,7 @@ async fn require_trusted_auth_header(
         .await
 }
 
-fn add_trusted_auth_layer(
-    router: Router,
-    auth: Option<TrustedAuthHeaderConfig>,
-) -> Router {
+fn add_trusted_auth_layer(router: Router, auth: Option<TrustedAuthHeaderConfig>) -> Router {
     match auth {
         Some(auth) => router.layer(axum::middleware::from_fn_with_state(
             auth,
@@ -2141,10 +2190,11 @@ async fn mcp_search(
         if !policy.read_allowed(metadata, actor_email.as_deref()) {
             continue;
         }
-        if policy.expose_content && !doc_cache.contains_key(doc_id) {
-            if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
-                doc_cache.insert(*doc_id, content);
-            }
+        if policy.expose_content
+            && !doc_cache.contains_key(doc_id)
+            && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
+        {
+            doc_cache.insert(*doc_id, content);
         }
         let chunk = if policy.expose_content {
             doc_cache.get(doc_id).map(|content| {
@@ -2195,12 +2245,14 @@ async fn mcp_fetch_document(
                     .to_string(),
                 )]));
             }
-            Ok(CallToolResult::success(vec![Content::text(json!({
-                "doc_id": req.doc_id,
-                "metadata": metadata,
-                "content": content,
-            })
-            .to_string())]))
+            Ok(CallToolResult::success(vec![Content::text(
+                json!({
+                    "doc_id": req.doc_id,
+                    "metadata": metadata,
+                    "content": content,
+                })
+                .to_string(),
+            )]))
         }
         None => Ok(CallToolResult::success(vec![Content::text(
             json!({ "error": format!("document {} not found", req.doc_id) }).to_string(),
@@ -2262,7 +2314,11 @@ async fn mcp_list_tags(
         if !policy.read_allowed(&doc.metadata, actor_email.as_deref()) {
             continue;
         }
-        if let Some(tags) = doc.metadata.get("tags").and_then(serde_json::Value::as_array) {
+        if let Some(tags) = doc
+            .metadata
+            .get("tags")
+            .and_then(serde_json::Value::as_array)
+        {
             for tag in tags.iter().filter_map(serde_json::Value::as_str) {
                 let tag = tag.trim();
                 if !tag.is_empty() {
@@ -2270,7 +2326,11 @@ async fn mcp_list_tags(
                 }
             }
         }
-        if let Some(category) = doc.metadata.get("category").and_then(serde_json::Value::as_str) {
+        if let Some(category) = doc
+            .metadata
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+        {
             let category = category.trim();
             if !category.is_empty() {
                 *counts.entry(format!("category:{category}")).or_default() += 1;
@@ -2579,9 +2639,13 @@ async fn list_documents(limit: usize, offset: usize) -> Result<()> {
     }
 
     for doc in docs {
-        println!("================================================================================");
+        println!(
+            "================================================================================"
+        );
         println!("DOCID={:06}", doc.doc_id);
-        println!("================================================================================");
+        println!(
+            "================================================================================"
+        );
         print_metadata(&doc.metadata);
         println!();
     }
@@ -2681,8 +2745,7 @@ async fn run_serve(
         .trim()
         .trim_start_matches('@')
         .to_string();
-    let allowed_email_domain = Some(allowed_email_domain)
-        .filter(|domain| !domain.is_empty());
+    let allowed_email_domain = Some(allowed_email_domain).filter(|domain| !domain.is_empty());
     let trusted_auth_header = trusted_auth_header
         .map(|header| header.trim().to_string())
         .filter(|header| !header.is_empty());
@@ -2697,15 +2760,13 @@ async fn run_serve(
             })
         })
         .transpose()?;
-    let write_token = match write_token_env {
-        Some(name) => Some(
-            std::env::var(&name)
-                .with_context(|| {
-                    format!("--write-token-env was set to {name}, but it is not set")
-                })?,
-        ),
-        None => None,
-    };
+    let write_token =
+        match write_token_env {
+            Some(name) => Some(std::env::var(&name).with_context(|| {
+                format!("--write-token-env was set to {name}, but it is not set")
+            })?),
+            None => None,
+        };
     let _ = MCP_POLICY.set(McpPolicy {
         allowed_email_domain,
         write_token,
@@ -2800,12 +2861,9 @@ async fn run_serve(
                 .layer(tower_http::trace::TraceLayer::new_for_http()),
             trusted_auth.clone(),
         );
-        axum::serve(
-            listener,
-            router,
-        )
-        .with_graceful_shutdown(shutdown)
-        .await?;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await?;
     } else {
         let service = StreamableHttpService::new(
             {
@@ -2821,18 +2879,16 @@ async fn run_serve(
                 .layer(tower_http::trace::TraceLayer::new_for_http()),
             trusted_auth,
         );
-        axum::serve(
-            listener,
-            router,
-        )
-        .with_graceful_shutdown(shutdown)
-        .await?;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await?;
     }
 
     Ok(())
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use lopdf::{Dictionary, Document, Object, Stream};

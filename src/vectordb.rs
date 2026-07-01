@@ -106,10 +106,7 @@ impl VectorDatabaseSchema {
             "SELECT content, metadata FROM documents_{} WHERE id = ?1",
             vec_size
         );
-        let fetch_metadata = format!(
-            "SELECT metadata FROM documents_{} WHERE id = ?1",
-            vec_size
-        );
+        let fetch_metadata = format!("SELECT metadata FROM documents_{} WHERE id = ?1", vec_size);
         let list_documents = format!(
             "SELECT id, metadata FROM documents_{} ORDER BY id LIMIT ?1 OFFSET ?2",
             vec_size
@@ -718,7 +715,10 @@ impl VectorDatabaseConnection {
 
     /// Retrieves a document's metadata by ID without decompressing content.
     pub async fn fetch_metadata(&self, doc_id: i64) -> Result<Option<Value>> {
-        let mut rows = self.conn.query(&self.schema.fetch_metadata, [doc_id]).await?;
+        let mut rows = self
+            .conn
+            .query(&self.schema.fetch_metadata, [doc_id])
+            .await?;
         if let Some(row) = rows.next().await? {
             let meta_str: String = row.get(0)?;
             Ok(Some(serde_json::from_str(&meta_str)?))
