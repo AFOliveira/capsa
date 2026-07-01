@@ -11,7 +11,20 @@ use crate::error::{DatabaseError, Result};
 use crate::executor::Executor;
 use libsql::{Builder, Connection, Database, Transaction, TransactionBehavior};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DocumentSummary {
+    pub doc_id: i64,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: u64,
+}
 
 #[derive(Debug)]
 struct VectorDatabaseSchema {
@@ -25,6 +38,11 @@ struct VectorDatabaseSchema {
     search_topk_with_distance: String,
     search_topk_with_vectors: String,
     fetch_document: String,
+    fetch_metadata: String,
+    list_documents: String,
+    list_all_metadata: String,
+    update_metadata: String,
+    delete_document: String,
 }
 
 impl VectorDatabaseSchema {
@@ -88,6 +106,20 @@ impl VectorDatabaseSchema {
             "SELECT content, metadata FROM documents_{} WHERE id = ?1",
             vec_size
         );
+        let fetch_metadata = format!(
+            "SELECT metadata FROM documents_{} WHERE id = ?1",
+            vec_size
+        );
+        let list_documents = format!(
+            "SELECT id, metadata FROM documents_{} ORDER BY id LIMIT ?1 OFFSET ?2",
+            vec_size
+        );
+        let list_all_metadata = format!("SELECT metadata FROM documents_{} ORDER BY id", vec_size);
+        let update_metadata = format!(
+            "UPDATE documents_{} SET metadata = ?1 WHERE id = ?2",
+            vec_size
+        );
+        let delete_document = format!("DELETE FROM documents_{} WHERE id = ?1", vec_size);
         VectorDatabaseSchema {
             vec_size,
             create_documents_table,
@@ -99,6 +131,11 @@ impl VectorDatabaseSchema {
             search_topk_with_distance,
             search_topk_with_vectors,
             fetch_document,
+            fetch_metadata,
+            list_documents,
+            list_all_metadata,
+            update_metadata,
+            delete_document,
         }
     }
 }
@@ -679,6 +716,91 @@ impl VectorDatabaseConnection {
         }
     }
 
+    /// Retrieves a document's metadata by ID without decompressing content.
+    pub async fn fetch_metadata(&self, doc_id: i64) -> Result<Option<Value>> {
+        let mut rows = self.conn.query(&self.schema.fetch_metadata, [doc_id]).await?;
+        if let Some(row) = rows.next().await? {
+            let meta_str: String = row.get(0)?;
+            Ok(Some(serde_json::from_str(&meta_str)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Lists document IDs and metadata without decompressing document content.
+    pub async fn list_documents(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentSummary>> {
+        let mut rows = self
+            .conn
+            .query(&self.schema.list_documents, (limit as i64, offset as i64))
+            .await?;
+
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let doc_id: i64 = row.get(0)?;
+            let meta_str: String = row.get(1)?;
+            let metadata: Value = serde_json::from_str(&meta_str)?;
+            docs.push(DocumentSummary { doc_id, metadata });
+        }
+        Ok(docs)
+    }
+
+    /// Lists tag/category counts derived from document metadata.
+    ///
+    /// Tags are read from metadata `tags: string[]`. A scalar `category` is also
+    /// surfaced as `category:<value>` so category-only databases are discoverable.
+    pub async fn list_tags(&self) -> Result<Vec<TagCount>> {
+        let mut rows = self.conn.query(&self.schema.list_all_metadata, ()).await?;
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+
+        while let Some(row) = rows.next().await? {
+            let meta_str: String = row.get(0)?;
+            let metadata: Value = serde_json::from_str(&meta_str)?;
+
+            if let Some(tags) = metadata.get("tags").and_then(Value::as_array) {
+                for tag in tags.iter().filter_map(Value::as_str) {
+                    let tag = tag.trim();
+                    if !tag.is_empty() {
+                        *counts.entry(tag.to_string()).or_default() += 1;
+                    }
+                }
+            }
+
+            if let Some(category) = metadata.get("category").and_then(Value::as_str) {
+                let category = category.trim();
+                if !category.is_empty() {
+                    *counts.entry(format!("category:{category}")).or_default() += 1;
+                }
+            }
+        }
+
+        Ok(counts
+            .into_iter()
+            .map(|(tag, count)| TagCount { tag, count })
+            .collect())
+    }
+
+    /// Replaces a document's metadata JSON. Embeddings and content are unchanged.
+    pub async fn update_metadata(&self, doc_id: i64, metadata: Value) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute(&self.schema.update_metadata, (metadata.to_string(), doc_id))
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a document and its embeddings via the schema's ON DELETE CASCADE.
+    pub async fn delete_document(&self, doc_id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute(&self.schema.delete_document, [doc_id])
+            .await?;
+        Ok(changed > 0)
+    }
+
     #[cfg(test)]
     async fn get_journal_mode(&self) -> Result<String> {
         let mut rows = self.conn.query("PRAGMA journal_mode", ()).await?;
@@ -761,7 +883,15 @@ impl VectorDatabase {
             let dim = VectorDatabaseConnection::parse_embedding_dim(&raw_dim)?;
             Ok(Some(dim))
         } else {
-            Ok(None)
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            let legacy_dims = VectorDatabaseConnection::detect_legacy_dimensions_tx(&tx).await?;
+            tx.commit().await?;
+            Ok(match legacy_dims.as_slice() {
+                [dim] => Some(*dim),
+                _ => None,
+            })
         }
     }
 }

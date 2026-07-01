@@ -4,7 +4,9 @@ use capsa::config::Config;
 use capsa::documentdb::DocumentDatabase;
 use capsa::executor::Executor;
 use capsa::queue::{Queue, queue_db_path};
+use capsa::vectordb::{VectorDatabase, VectorDatabaseConnection};
 use clap::{Parser, Subcommand};
+use futures::StreamExt;
 use lru::LruCache;
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -16,14 +18,70 @@ use rmcp::{
     },
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use yt_transcript_rs::YouTubeTranscriptApi;
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
+static MCP_POLICY: OnceLock<McpPolicy> = OnceLock::new();
 const MAX_INGEST_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_URL_INGEST_BYTES: usize = MAX_INGEST_FILE_SIZE_BYTES as usize;
+
+#[derive(Debug, Clone)]
+struct McpPolicy {
+    allowed_email_domain: Option<String>,
+    write_token: Option<String>,
+    expose_content: bool,
+}
+
+impl Default for McpPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_email_domain: None,
+            write_token: None,
+            expose_content: true,
+        }
+    }
+}
+
+impl McpPolicy {
+    fn actor_allowed(&self, actor_email: Option<&str>) -> bool {
+        let Some(domain) = self.allowed_email_domain.as_deref() else {
+            return true;
+        };
+        let Some(email) = actor_email.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        email
+            .rsplit_once('@')
+            .map(|(_, actual)| actual.eq_ignore_ascii_case(domain.trim_start_matches('@')))
+            .unwrap_or(false)
+    }
+
+    fn read_allowed(&self, metadata: &serde_json::Value, actor_email: Option<&str>) -> bool {
+        let access = metadata
+            .get("access")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("public");
+        match access {
+            "public" => true,
+            "company" | "private" => self.actor_allowed(actor_email),
+            _ => self.actor_allowed(actor_email),
+        }
+    }
+
+    fn write_allowed(&self, actor_email: Option<&str>, write_token: Option<&str>) -> bool {
+        if !self.actor_allowed(actor_email) {
+            return false;
+        }
+        match self.write_token.as_deref() {
+            Some(expected) => write_token == Some(expected),
+            None => true,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "capsa")]
@@ -65,6 +123,15 @@ enum Commands {
             help = "Path to a JSON object merged into extracted PDF metadata"
         )]
         metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
     },
     Pptx {
         #[arg(help = "Path to the PPTX file")]
@@ -75,6 +142,15 @@ enum Commands {
             help = "Path to a JSON object merged into extracted PPTX metadata"
         )]
         metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
     },
     Txt {
         #[arg(help = "Path to the plain text file")]
@@ -82,6 +158,15 @@ enum Commands {
 
         #[arg(long, help = "Path to a JSON object merged into the document metadata")]
         metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
     },
     Xls {
         #[arg(help = "Path to the spreadsheet file (.xls, .xlsx, .ods)")]
@@ -89,6 +174,72 @@ enum Commands {
 
         #[arg(long, help = "Path to a JSON object merged into the document metadata")]
         metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
+    },
+    Code {
+        #[arg(help = "Path to a code file or directory of code files")]
+        path: PathBuf,
+
+        #[arg(long, help = "Path to a JSON object merged into each document metadata")]
+        metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
+    },
+    Url {
+        #[arg(help = "HTTP or HTTPS URL to fetch and index")]
+        url: String,
+
+        #[arg(long, help = "Path to a JSON object merged into the document metadata")]
+        metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
+    },
+    Meeting {
+        #[arg(help = "Path to a meeting transcript text file")]
+        path: PathBuf,
+
+        #[arg(long, help = "Meeting title to store in metadata")]
+        title: Option<String>,
+
+        #[arg(long, help = "Meeting date to store in metadata, preferably YYYY-MM-DD")]
+        date: Option<String>,
+
+        #[arg(long = "participant", help = "Participant to add; can be repeated")]
+        participants: Vec<String>,
+
+        #[arg(long, help = "Path to a JSON object merged into the document metadata")]
+        metadata_json: Option<PathBuf>,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
     },
     Yt {
         #[arg(help = "YouTube video ID or URL")]
@@ -96,6 +247,15 @@ enum Commands {
 
         #[arg(long = "lang", default_value = "en", help = "Transcript language code")]
         lang: String,
+
+        #[arg(long = "tag", help = "Tag to add to metadata; can be repeated")]
+        tags: Vec<String>,
+
+        #[arg(long, help = "Category to add to metadata")]
+        category: Option<String>,
+
+        #[arg(long, help = "Access label, for example public, company, or private")]
+        access: Option<String>,
     },
     Ask {
         #[arg(help = "Query string")]
@@ -121,6 +281,52 @@ enum Commands {
 
         #[arg(long, help = "Enable write access (exposes the ingest MCP tool)")]
         rw: bool,
+
+        #[arg(long, help = "Require MCP actor_email values to be in this email domain")]
+        allowed_email_domain: Option<String>,
+
+        #[arg(
+            long,
+            help = "Environment variable containing the write token required for MCP write tools"
+        )]
+        write_token_env: Option<String>,
+
+        #[arg(long, help = "Hide raw chunks and full document content from MCP responses")]
+        metadata_only: bool,
+    },
+    /// List indexed documents without decompressing their content.
+    List {
+        #[arg(short = 'n', long, default_value = "50", help = "Maximum records to list")]
+        limit: usize,
+
+        #[arg(long, default_value = "0", help = "Offset into the document list")]
+        offset: usize,
+    },
+    /// List tags and categories found in document metadata.
+    Tags,
+    /// Replace a document's metadata JSON. Content and embeddings are unchanged.
+    UpdateMetadata {
+        #[arg(help = "Document ID to update")]
+        doc_id: i64,
+
+        #[arg(help = "Path to a JSON object that replaces the document metadata")]
+        metadata_json: PathBuf,
+    },
+    /// Set a document category and/or add tags without replacing other metadata.
+    Categorize {
+        #[arg(help = "Document ID to update")]
+        doc_id: i64,
+
+        #[arg(long, help = "Category to set")]
+        category: Option<String>,
+
+        #[arg(long = "tag", help = "Tag to add; can be repeated")]
+        tags: Vec<String>,
+    },
+    /// Delete an indexed document and its embedding rows.
+    Delete {
+        #[arg(help = "Document ID to delete")]
+        doc_id: i64,
     },
     /// Show the current state of the ingestion pipeline queue.
     Status {
@@ -404,7 +610,11 @@ fn pptx_extract_drawingml_text(xml: &str) -> String {
     result
 }
 
-async fn add_pptx_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Result<()> {
+async fn add_pptx_document(
+    path: PathBuf,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
     println!("================================================================================");
     println!("PPTX DOCUMENT INGESTION SYSTEM");
     println!("================================================================================");
@@ -417,16 +627,10 @@ async fn add_pptx_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Res
 
     println!("EXTRACTING TEXT...");
     let (mut metadata, text) = extract_pptx_metadata_and_text(&path).await?;
+    metadata["source"] = "pptx".into();
+    metadata["source_type"] = "pptx".into();
 
-    if let Some(metadata_path) = metadata_json {
-        let raw = std::fs::read_to_string(&metadata_path).with_context(|| {
-            format!("Failed to read metadata JSON: {}", metadata_path.display())
-        })?;
-        let overlay: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-            format!("Failed to parse metadata JSON: {}", metadata_path.display())
-        })?;
-        merge_metadata(&mut metadata, overlay)?;
-    }
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
 
     println!("EXTRACTION COMPLETE");
     println!("TEXT SIZE.: {} CHARACTERS", text.len());
@@ -454,14 +658,9 @@ async fn add_pptx_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Res
     println!();
 
     print!("OPENING QUEUE...");
-    let config = CONFIG.get().expect("Config not initialized");
-    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
-    let conn = queue.connect().await?;
+    enqueue_document(&format!("pptx:{}", path.display()), &metadata, &text).await?;
     println!(" DONE");
     println!();
-
-    conn.enqueue(&format!("pptx:{}", path.display()), &metadata, &text)
-        .await?;
 
     println!();
     println!("================================================================================");
@@ -510,6 +709,32 @@ fn skip_oversized_ingest_file(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+#[derive(Debug, Clone, Default)]
+struct MetadataOptions {
+    tags: Vec<String>,
+    category: Option<String>,
+    access: Option<String>,
+}
+
+fn metadata_options(
+    tags: Vec<String>,
+    category: Option<String>,
+    access: Option<String>,
+) -> MetadataOptions {
+    MetadataOptions {
+        tags,
+        category,
+        access,
+    }
+}
+
+fn read_metadata_json(path: &Path) -> Result<serde_json::Value> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read metadata JSON: {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse metadata JSON: {}", path.display()))
+}
+
 fn merge_metadata(base: &mut serde_json::Value, overlay: serde_json::Value) -> Result<()> {
     let base_obj = base
         .as_object_mut()
@@ -522,6 +747,59 @@ fn merge_metadata(base: &mut serde_json::Value, overlay: serde_json::Value) -> R
         base_obj.insert(k.clone(), v.clone());
     }
     Ok(())
+}
+
+fn apply_metadata_options(
+    base: &mut serde_json::Value,
+    metadata_json: Option<PathBuf>,
+    options: &MetadataOptions,
+) -> Result<()> {
+    if let Some(metadata_path) = metadata_json {
+        merge_metadata(base, read_metadata_json(&metadata_path)?)?;
+    }
+
+    let base_obj = base
+        .as_object_mut()
+        .context("Document metadata must be a JSON object")?;
+
+    if !options.tags.is_empty() {
+        let mut tags = BTreeSet::new();
+        if let Some(existing) = base_obj.get("tags").and_then(serde_json::Value::as_array) {
+            for tag in existing.iter().filter_map(serde_json::Value::as_str) {
+                let tag = tag.trim();
+                if !tag.is_empty() {
+                    tags.insert(tag.to_string());
+                }
+            }
+        }
+        for tag in &options.tags {
+            let tag = tag.trim();
+            if !tag.is_empty() {
+                tags.insert(tag.to_string());
+            }
+        }
+        base_obj.insert(
+            "tags".to_string(),
+            serde_json::Value::Array(tags.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+
+    if let Some(category) = options.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        base_obj.insert("category".to_string(), category.into());
+    }
+
+    if let Some(access) = options.access.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        base_obj.insert("access".to_string(), access.into());
+    }
+
+    Ok(())
+}
+
+async fn enqueue_document(source: &str, metadata: &serde_json::Value, text: &str) -> Result<i64> {
+    let config = CONFIG.get().expect("Config not initialized");
+    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
+    let conn = queue.connect().await?;
+    conn.enqueue(source, metadata, text).await
 }
 
 fn extract_video_id(id_or_url: &str) -> Result<String> {
@@ -538,21 +816,25 @@ fn extract_video_id(id_or_url: &str) -> Result<String> {
         return Ok(id_or_url[start..end].to_string());
     }
 
-    if id_or_url.contains("youtu.be/")
-        && let Some(slash_pos) = id_or_url.rfind('/')
-    {
-        let start = slash_pos + 1;
-        let end = id_or_url[start..]
-            .find('?')
-            .map(|pos| start + pos)
-            .unwrap_or(id_or_url.len());
-        return Ok(id_or_url[start..end].to_string());
+    if id_or_url.contains("youtu.be/") {
+        if let Some(slash_pos) = id_or_url.rfind('/') {
+            let start = slash_pos + 1;
+            let end = id_or_url[start..]
+                .find('?')
+                .map(|pos| start + pos)
+                .unwrap_or(id_or_url.len());
+            return Ok(id_or_url[start..end].to_string());
+        }
     }
 
     anyhow::bail!("Could not extract video ID from: {}", id_or_url);
 }
 
-async fn add_yt_document(id_or_url: String, lang: String) -> Result<()> {
+async fn add_yt_document(
+    id_or_url: String,
+    lang: String,
+    options: MetadataOptions,
+) -> Result<()> {
     println!("================================================================================");
     println!("YOUTUBE TRANSCRIPT INGESTION SYSTEM");
     println!("================================================================================");
@@ -602,23 +884,21 @@ async fn add_yt_document(id_or_url: String, lang: String) -> Result<()> {
     println!("LANGUAGE..: {}", transcript.language);
     println!();
 
-    let metadata = json!({
+    let mut metadata = json!({
         "title": title,
         "author": author,
         "video_url": video_url,
         "video_id": video_id,
         "language": transcript.language,
+        "source": "youtube",
+        "source_type": "youtube",
     });
+    apply_metadata_options(&mut metadata, None, &options)?;
 
     print!("OPENING QUEUE...");
-    let config = CONFIG.get().expect("Config not initialized");
-    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
-    let conn = queue.connect().await?;
+    enqueue_document(&format!("yt:{}", video_id), &metadata, &text).await?;
     println!(" DONE");
     println!();
-
-    conn.enqueue(&format!("yt:{}", video_id), &metadata, &text)
-        .await?;
 
     println!();
     println!("================================================================================");
@@ -628,7 +908,11 @@ async fn add_yt_document(id_or_url: String, lang: String) -> Result<()> {
     Ok(())
 }
 
-async fn add_pdf_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Result<()> {
+async fn add_pdf_document(
+    path: PathBuf,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
     println!("================================================================================");
     println!("PDF DOCUMENT INGESTION SYSTEM");
     println!("================================================================================");
@@ -641,16 +925,10 @@ async fn add_pdf_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
 
     println!("EXTRACTING TEXT...");
     let (mut metadata, text) = extract_pdf_metadata_and_text(&path).await?;
+    metadata["source"] = "pdf".into();
+    metadata["source_type"] = "pdf".into();
 
-    if let Some(metadata_path) = metadata_json {
-        let raw = std::fs::read_to_string(&metadata_path).with_context(|| {
-            format!("Failed to read metadata JSON: {}", metadata_path.display())
-        })?;
-        let overlay: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-            format!("Failed to parse metadata JSON: {}", metadata_path.display())
-        })?;
-        merge_metadata(&mut metadata, overlay)?;
-    }
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
 
     println!("EXTRACTION COMPLETE");
     println!("TEXT SIZE.: {} CHARACTERS", text.len());
@@ -671,14 +949,9 @@ async fn add_pdf_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
     println!();
 
     print!("OPENING QUEUE...");
-    let config = CONFIG.get().expect("Config not initialized");
-    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
-    let conn = queue.connect().await?;
+    enqueue_document(&format!("pdf:{}", path.display()), &metadata, &text).await?;
     println!(" DONE");
     println!();
-
-    conn.enqueue(&format!("pdf:{}", path.display()), &metadata, &text)
-        .await?;
 
     println!();
     println!("================================================================================");
@@ -688,7 +961,11 @@ async fn add_pdf_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
     Ok(())
 }
 
-async fn add_txt_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Result<()> {
+async fn add_txt_document(
+    path: PathBuf,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
     println!("================================================================================");
     println!("TEXT DOCUMENT INGESTION SYSTEM");
     println!("================================================================================");
@@ -707,17 +984,13 @@ async fn add_txt_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut metadata = serde_json::json!({ "title": title });
-
-    if let Some(metadata_path) = metadata_json {
-        let raw = std::fs::read_to_string(&metadata_path).with_context(|| {
-            format!("Failed to read metadata JSON: {}", metadata_path.display())
-        })?;
-        let overlay: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-            format!("Failed to parse metadata JSON: {}", metadata_path.display())
-        })?;
-        merge_metadata(&mut metadata, overlay)?;
-    }
+    let mut metadata = serde_json::json!({
+        "title": title,
+        "path": path.display().to_string(),
+        "source": "text",
+        "source_type": "text",
+    });
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
 
     println!("TEXT SIZE.: {} CHARACTERS", text.len());
     println!(
@@ -730,17 +1003,490 @@ async fn add_txt_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
     println!();
 
     print!("OPENING QUEUE...");
-    let config = CONFIG.get().expect("Config not initialized");
-    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
-    let conn = queue.connect().await?;
+    let queue_id = enqueue_document(&format!("txt:{}", path.display()), &metadata, &text).await?;
     println!(" DONE");
     println!();
 
-    let queue_id = conn
-        .enqueue(&format!("txt:{}", path.display()), &metadata, &text)
-        .await?;
-
     println!();
+    println!("================================================================================");
+    println!("QUEUED FOR INGESTION  DOCID={}", queue_id);
+    println!("================================================================================");
+
+    Ok(())
+}
+
+fn code_language(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+        "rs" => "rust",
+        "py" => "python",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "jsx" => "javascript-react",
+        "go" => "go",
+        "java" => "java",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "cs" => "csharp",
+        "rb" => "ruby",
+        "php" => "php",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "scala" => "scala",
+        "sh" | "bash" | "zsh" => "shell",
+        "sql" => "sql",
+        "md" | "mdx" => "markdown",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "html" | "htm" => "html",
+        "css" | "scss" | "sass" => "css",
+        "xml" => "xml",
+        "proto" => "protobuf",
+        "dockerfile" => "dockerfile",
+        _ => "text",
+    }
+}
+
+fn is_code_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if matches!(
+        name,
+        "Dockerfile" | "Makefile" | "Justfile" | "Rakefile" | "Gemfile" | "go.mod" | "Cargo.toml"
+    ) {
+        return true;
+    }
+
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or_default(),
+        "rs" | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "md"
+            | "mdx"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "xml"
+            | "proto"
+    )
+}
+
+fn is_skipped_code_dir(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".cache"
+            | "vendor"
+    )
+}
+
+fn collect_code_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        if is_code_file(path) {
+            files.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+
+    if is_skipped_code_dir(path) {
+        return Ok(());
+    }
+
+    let mut entries = std::fs::read_dir(path)
+        .with_context(|| format!("Failed to read directory: {}", path.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("Failed to read directory entry: {}", path.display()))?;
+    entries.sort_by_key(|entry| entry.path());
+
+    for entry in entries {
+        let child = entry.path();
+        if child.is_dir() {
+            collect_code_files(&child, files)?;
+        } else if child.is_file() && is_code_file(&child) {
+            files.push(child);
+        }
+    }
+
+    Ok(())
+}
+
+async fn add_code_documents(
+    path: PathBuf,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
+    println!("================================================================================");
+    println!("CODE INGESTION SYSTEM");
+    println!("================================================================================");
+    println!("PATH......: {}", path.display());
+    println!();
+
+    let overlay = match metadata_json {
+        Some(path) => Some(read_metadata_json(&path)?),
+        None => None,
+    };
+
+    let mut files = Vec::new();
+    collect_code_files(&path, &mut files)?;
+    if files.is_empty() {
+        println!("*** NO CODE FILES FOUND ***");
+        return Ok(());
+    }
+    let root = if path.is_dir() {
+        path.clone()
+    } else {
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    println!("FILES.....: {}", files.len());
+    println!();
+
+    let mut queued = 0usize;
+    for file in files {
+        if skip_oversized_ingest_file(&file)? {
+            continue;
+        }
+
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("SKIP......: {} ({})", file.display(), e);
+                continue;
+            }
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+
+        let language = code_language(&file);
+        let file_meta = std::fs::metadata(&file)
+            .with_context(|| format!("Failed to read file metadata: {}", file.display()))?;
+        let modified_unix = file_meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        let relative_path = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let title = file
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.display().to_string());
+        let mut metadata = json!({
+            "title": title,
+            "path": file.display().to_string(),
+            "relative_path": relative_path,
+            "extension": file.extension().and_then(|e| e.to_str()).unwrap_or_default(),
+            "language": language,
+            "size_bytes": file_meta.len(),
+            "modified_unix": modified_unix,
+            "source": "code",
+            "source_type": "code",
+        });
+        if let Some(overlay) = overlay.clone() {
+            merge_metadata(&mut metadata, overlay)?;
+        }
+        apply_metadata_options(&mut metadata, None, &options)?;
+
+        let text = format!(
+            "File: {}\nLanguage: {}\n\n```{}\n{}\n```",
+            file.display(),
+            language,
+            language,
+            raw
+        );
+        enqueue_document(&format!("code:{}", file.display()), &metadata, &text).await?;
+        queued += 1;
+    }
+
+    println!("================================================================================");
+    println!("QUEUED CODE FILES: {}", queued);
+    println!("================================================================================");
+
+    Ok(())
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn html_entity_decode(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let title_start = lower.find("<title")?;
+    let after_open = lower[title_start..].find('>')? + title_start + 1;
+    let title_end = lower[after_open..].find("</title>")? + after_open;
+    let title = html_entity_decode(&html[after_open..title_end]);
+    let title = collapse_whitespace(&title);
+    if title.is_empty() { None } else { Some(title) }
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+
+    collapse_whitespace(&html_entity_decode(&out))
+}
+
+async fn add_url_document(
+    url: String,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
+    println!("================================================================================");
+    println!("URL INGESTION SYSTEM");
+    println!("================================================================================");
+    println!("URL.......: {}", url);
+    println!();
+
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        anyhow::bail!("URL must start with http:// or https://");
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("capsa/0.1")
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch URL: {url}"))?
+        .error_for_status()
+        .with_context(|| format!("URL returned an error status: {url}"))?;
+    let final_url = response.url().to_string();
+    let domain = response.url().host_str().map(str::to_string);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_URL_INGEST_BYTES {
+            anyhow::bail!(
+                "URL response is too big to ingest: exceeds the {} limit",
+                format_size_u64(MAX_URL_INGEST_BYTES as u64)
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let is_html = content_type.contains("text/html") || body.to_lowercase().contains("<html");
+    let title = if is_html {
+        html_title(&body).unwrap_or_else(|| url.clone())
+    } else {
+        url.clone()
+    };
+    let extracted = if is_html { html_to_text(&body) } else { body };
+    if extracted.trim().is_empty() {
+        anyhow::bail!("URL did not contain embeddable text");
+    }
+
+    let fetched_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let mut metadata = json!({
+        "title": title,
+        "url": url,
+        "final_url": final_url,
+        "domain": domain,
+        "source": "url",
+        "source_type": "url",
+        "content_type": content_type,
+        "fetched_at_unix": fetched_at_unix,
+    });
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
+
+    let text = format!(
+        "URL: {}\nTitle: {}\nContent-Type: {}\n\n{}",
+        metadata.get("url").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata.get("title").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata
+            .get("content_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        extracted
+    );
+
+    print!("OPENING QUEUE...");
+    let queue_id = enqueue_document(
+        &format!(
+            "url:{}",
+            metadata.get("url").and_then(serde_json::Value::as_str).unwrap_or("")
+        ),
+        &metadata,
+        &text,
+    )
+    .await?;
+    println!(" DONE");
+    println!();
+
+    println!("================================================================================");
+    println!("QUEUED FOR INGESTION  DOCID={}", queue_id);
+    println!("================================================================================");
+
+    Ok(())
+}
+
+fn clean_meeting_transcript(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| {
+            let line = *line;
+            !line.is_empty()
+                && line != "WEBVTT"
+                && !line.chars().all(|ch| ch.is_ascii_digit())
+                && !line.contains("-->")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn add_meeting_document(
+    path: PathBuf,
+    title: Option<String>,
+    date: Option<String>,
+    participants: Vec<String>,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
+    println!("================================================================================");
+    println!("MEETING TRANSCRIPT INGESTION SYSTEM");
+    println!("================================================================================");
+    println!("FILE......: {}", path.display());
+    println!();
+
+    if skip_oversized_ingest_file(&path)? {
+        return Ok(());
+    }
+
+    let raw_transcript = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read meeting transcript: {}", path.display()))?;
+    let transcript = clean_meeting_transcript(&raw_transcript);
+    if transcript.trim().is_empty() {
+        anyhow::bail!("Meeting transcript is empty");
+    }
+
+    let title = title.unwrap_or_else(|| {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Meeting transcript".to_string())
+    });
+    let participants: Vec<String> = participants
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut metadata = json!({
+        "title": title,
+        "path": path.display().to_string(),
+        "source": "meeting",
+        "source_type": "meeting_transcript",
+        "participants": participants,
+    });
+    if let Some(date) = date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        metadata["date"] = date.into();
+    }
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
+
+    let text = format!(
+        "Meeting: {}\nDate: {}\nParticipants: {}\n\n{}",
+        metadata.get("title").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata.get("date").and_then(serde_json::Value::as_str).unwrap_or(""),
+        metadata
+            .get("participants")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        transcript
+    );
+
+    print!("OPENING QUEUE...");
+    let queue_id =
+        enqueue_document(&format!("meeting:{}", path.display()), &metadata, &text).await?;
+    println!(" DONE");
+    println!();
+
     println!("================================================================================");
     println!("QUEUED FOR INGESTION  DOCID={}", queue_id);
     println!("================================================================================");
@@ -865,7 +1611,11 @@ async fn extract_xls_text(path: &std::path::Path) -> Result<(serde_json::Value, 
         .context("Spreadsheet extraction task panicked")?
 }
 
-async fn add_xls_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Result<()> {
+async fn add_xls_document(
+    path: PathBuf,
+    metadata_json: Option<PathBuf>,
+    options: MetadataOptions,
+) -> Result<()> {
     println!("================================================================================");
     println!("SPREADSHEET INGESTION SYSTEM");
     println!("================================================================================");
@@ -878,16 +1628,11 @@ async fn add_xls_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
 
     println!("EXTRACTING TEXT...");
     let (mut metadata, text) = extract_xls_text(&path).await?;
+    metadata["path"] = path.display().to_string().into();
+    metadata["source"] = "spreadsheet".into();
+    metadata["source_type"] = "spreadsheet".into();
 
-    if let Some(metadata_path) = metadata_json {
-        let raw = std::fs::read_to_string(&metadata_path).with_context(|| {
-            format!("Failed to read metadata JSON: {}", metadata_path.display())
-        })?;
-        let overlay: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-            format!("Failed to parse metadata JSON: {}", metadata_path.display())
-        })?;
-        merge_metadata(&mut metadata, overlay)?;
-    }
+    apply_metadata_options(&mut metadata, metadata_json, &options)?;
 
     println!("EXTRACTION COMPLETE");
     println!("TEXT SIZE.: {} CHARACTERS", text.len());
@@ -915,15 +1660,9 @@ async fn add_xls_document(path: PathBuf, metadata_json: Option<PathBuf>) -> Resu
     println!();
 
     print!("OPENING QUEUE...");
-    let config = CONFIG.get().expect("Config not initialized");
-    let queue = Queue::new(&queue_db_path(&config.db_path)).await?;
-    let conn = queue.connect().await?;
+    let queue_id = enqueue_document(&format!("xls:{}", path.display()), &metadata, &text).await?;
     println!(" DONE");
     println!();
-
-    let queue_id = conn
-        .enqueue(&format!("xls:{}", path.display()), &metadata, &text)
-        .await?;
 
     println!();
     println!("================================================================================");
@@ -984,10 +1723,10 @@ async fn ask_query(query: String, show_distance: bool, top_k: usize) -> Result<(
                     chunk_end - chunk_start
                 );
 
-                if !doc_cache.contains(doc_id)
-                    && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
-                {
-                    doc_cache.put(*doc_id, content);
+                if !doc_cache.contains(doc_id) {
+                    if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
+                        doc_cache.put(*doc_id, content);
+                    }
                 }
                 if let Some(content) = doc_cache.get(doc_id) {
                     let start = *chunk_start as usize;
@@ -1035,10 +1774,10 @@ async fn ask_query(query: String, show_distance: bool, top_k: usize) -> Result<(
                     chunk_end - chunk_start
                 );
 
-                if !doc_cache.contains(doc_id)
-                    && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
-                {
-                    doc_cache.put(*doc_id, content);
+                if !doc_cache.contains(doc_id) {
+                    if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
+                        doc_cache.put(*doc_id, content);
+                    }
                 }
                 if let Some(content) = doc_cache.get(doc_id) {
                     let start = *chunk_start as usize;
@@ -1095,12 +1834,16 @@ struct SearchRequest {
     query: String,
     /// Number of results to return (default: 5)
     top_k: Option<usize>,
+    /// Optional caller email used for metadata access policy checks
+    actor_email: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct FetchDocumentRequest {
     /// Document ID as returned by the search tool
     doc_id: i64,
+    /// Optional caller email used for metadata access policy checks
+    actor_email: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1110,14 +1853,65 @@ struct IngestRequest {
     /// Document metadata as a JSON object. All fields are optional and free-form.
     /// Common fields: "title", "author", "source", "url", "date", "language".
     metadata: serde_json::Value,
+    /// Optional caller email used for write policy checks
+    actor_email: Option<String>,
+    /// Optional token required when the server is started with --write-token-env
+    write_token: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ListDocumentsRequest {
+    /// Maximum number of documents to list (default: 50, max: 500)
+    limit: Option<usize>,
+    /// Offset into the document list
+    offset: Option<usize>,
+    /// Optional caller email used for metadata access policy checks
+    actor_email: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct UpdateMetadataRequest {
+    /// Document ID to update
+    doc_id: i64,
+    /// Replacement metadata object
+    metadata: serde_json::Value,
+    /// Optional caller email used for write policy checks
+    actor_email: Option<String>,
+    /// Optional token required when the server is started with --write-token-env
+    write_token: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DeleteDocumentRequest {
+    /// Document ID to delete
+    doc_id: i64,
+    /// Optional caller email used for write policy checks
+    actor_email: Option<String>,
+    /// Optional token required when the server is started with --write-token-env
+    write_token: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ListTagsRequest {
+    /// Optional caller email used for metadata access policy checks
+    actor_email: Option<String>,
 }
 
 // ── Shared tool logic ────────────────────────────────────────────────────────
+
+fn mcp_policy() -> &'static McpPolicy {
+    MCP_POLICY.get_or_init(McpPolicy::default)
+}
+
+fn mcp_permission_error(message: &str) -> McpError {
+    McpError::internal_error(message.to_string(), None)
+}
 
 async fn mcp_search(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: SearchRequest,
 ) -> Result<CallToolResult, McpError> {
+    let policy = mcp_policy();
     let results = conn
         .search_topk_with_distance(&req.query, req.top_k.unwrap_or(5))
         .await
@@ -1127,16 +1921,23 @@ async fn mcp_search(
     let mut formatted = Vec::new();
 
     for (doc_id, metadata, distance, chunk_start, chunk_end) in &results {
-        if !doc_cache.contains_key(doc_id)
-            && let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await
-        {
-            doc_cache.insert(*doc_id, content);
+        if !policy.read_allowed(metadata, req.actor_email.as_deref()) {
+            continue;
         }
-        let chunk = doc_cache.get(doc_id).map(|content| {
-            let start = *chunk_start as usize;
-            let end = (*chunk_end as usize).min(content.len());
-            content[start..end].to_string()
-        });
+        if policy.expose_content && !doc_cache.contains_key(doc_id) {
+            if let Ok(Some((content, _))) = conn.fetch_document(*doc_id).await {
+                doc_cache.insert(*doc_id, content);
+            }
+        }
+        let chunk = if policy.expose_content {
+            doc_cache.get(doc_id).map(|content| {
+                let start = *chunk_start as usize;
+                let end = (*chunk_end as usize).min(content.len());
+                content[start..end].to_string()
+            })
+        } else {
+            None
+        };
         formatted.push(json!({
             "doc_id": doc_id,
             "similarity_pct": ((1.0 - distance) * 10000.0).round() / 100.0,
@@ -1156,19 +1957,33 @@ async fn mcp_fetch_document(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: FetchDocumentRequest,
 ) -> Result<CallToolResult, McpError> {
+    let policy = mcp_policy();
     match conn
         .fetch_document(req.doc_id)
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
     {
-        Some((content, metadata)) => Ok(CallToolResult::success(vec![Content::text(
-            json!({
+        Some((content, metadata)) => {
+            if !policy.read_allowed(&metadata, req.actor_email.as_deref()) {
+                return Err(mcp_permission_error("document access denied"));
+            }
+            if !policy.expose_content {
+                return Ok(CallToolResult::success(vec![Content::text(
+                    json!({
+                        "doc_id": req.doc_id,
+                        "metadata": metadata,
+                        "content_disabled": true,
+                    })
+                    .to_string(),
+                )]));
+            }
+            Ok(CallToolResult::success(vec![Content::text(json!({
                 "doc_id": req.doc_id,
                 "metadata": metadata,
                 "content": content,
             })
-            .to_string(),
-        )])),
+            .to_string())]))
+        }
         None => Ok(CallToolResult::success(vec![Content::text(
             json!({ "error": format!("document {} not found", req.doc_id) }).to_string(),
         )])),
@@ -1179,11 +1994,105 @@ async fn mcp_ingest(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: IngestRequest,
 ) -> Result<CallToolResult, McpError> {
+    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+        return Err(mcp_permission_error("write access denied"));
+    }
     conn.insert(req.metadata, &req.text)
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::success(vec![Content::text(
         "queued for ingestion",
+    )]))
+}
+
+async fn mcp_list_documents(
+    conn: &capsa::documentdb::DocumentDatabaseConnection,
+    req: ListDocumentsRequest,
+) -> Result<CallToolResult, McpError> {
+    let policy = mcp_policy();
+    let limit = req.limit.unwrap_or(50).min(500);
+    let offset = req.offset.unwrap_or(0);
+    let docs = conn
+        .list_documents(limit, offset)
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let docs: Vec<_> = docs
+        .into_iter()
+        .filter(|doc| policy.read_allowed(&doc.metadata, req.actor_email.as_deref()))
+        .map(|doc| json!({ "doc_id": doc.doc_id, "metadata": doc.metadata }))
+        .collect();
+    Ok(CallToolResult::success(vec![Content::text(
+        json!({ "documents": docs }).to_string(),
+    )]))
+}
+
+async fn mcp_list_tags(
+    conn: &capsa::documentdb::DocumentDatabaseConnection,
+    req: ListTagsRequest,
+) -> Result<CallToolResult, McpError> {
+    let policy = mcp_policy();
+    let docs = conn
+        .list_documents(10_000, 0)
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for doc in docs {
+        if !policy.read_allowed(&doc.metadata, req.actor_email.as_deref()) {
+            continue;
+        }
+        if let Some(tags) = doc.metadata.get("tags").and_then(serde_json::Value::as_array) {
+            for tag in tags.iter().filter_map(serde_json::Value::as_str) {
+                let tag = tag.trim();
+                if !tag.is_empty() {
+                    *counts.entry(tag.to_string()).or_default() += 1;
+                }
+            }
+        }
+        if let Some(category) = doc.metadata.get("category").and_then(serde_json::Value::as_str) {
+            let category = category.trim();
+            if !category.is_empty() {
+                *counts.entry(format!("category:{category}")).or_default() += 1;
+            }
+        }
+    }
+    let tags: Vec<_> = counts
+        .into_iter()
+        .map(|(tag, count)| json!({ "tag": tag, "count": count }))
+        .collect();
+    Ok(CallToolResult::success(vec![Content::text(
+        json!({ "tags": tags }).to_string(),
+    )]))
+}
+
+async fn mcp_update_metadata(
+    conn: &capsa::documentdb::DocumentDatabaseConnection,
+    req: UpdateMetadataRequest,
+) -> Result<CallToolResult, McpError> {
+    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+        return Err(mcp_permission_error("write access denied"));
+    }
+    let updated = conn
+        .update_metadata(req.doc_id, req.metadata)
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::success(vec![Content::text(
+        json!({ "updated": updated }).to_string(),
+    )]))
+}
+
+async fn mcp_delete_document(
+    conn: &capsa::documentdb::DocumentDatabaseConnection,
+    req: DeleteDocumentRequest,
+) -> Result<CallToolResult, McpError> {
+    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+        return Err(mcp_permission_error("write access denied"));
+    }
+    let deleted = conn
+        .delete_document(req.doc_id)
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::success(vec![Content::text(
+        json!({ "deleted": deleted }).to_string(),
     )]))
 }
 
@@ -1204,9 +2113,7 @@ impl CapsaServerRO {
         }
     }
 
-    #[tool(
-        description = "Search the document database for content semantically matching a query. Returns ranked chunks with similarity scores, metadata, and the matched text."
-    )]
+    #[tool(description = "Search semantically and return ranked chunks with metadata.")]
     async fn search(
         &self,
         Parameters(req): Parameters<SearchRequest>,
@@ -1222,6 +2129,24 @@ impl CapsaServerRO {
     ) -> Result<CallToolResult, McpError> {
         let conn = self.conn.lock().await;
         mcp_fetch_document(&conn, req).await
+    }
+
+    #[tool(description = "List document IDs and metadata visible to the caller.")]
+    async fn list_documents(
+        &self,
+        Parameters(req): Parameters<ListDocumentsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_list_documents(&conn, req).await
+    }
+
+    #[tool(description = "List tag and category counts visible to the caller.")]
+    async fn list_tags(
+        &self,
+        Parameters(req): Parameters<ListTagsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_list_tags(&conn, req).await
     }
 }
 
@@ -1250,9 +2175,7 @@ impl CapsaServer {
         }
     }
 
-    #[tool(
-        description = "Search the document database for content semantically matching a query. Returns ranked chunks with similarity scores, metadata, and the matched text."
-    )]
+    #[tool(description = "Search semantically and return ranked chunks with metadata.")]
     async fn search(
         &self,
         Parameters(req): Parameters<SearchRequest>,
@@ -1270,15 +2193,49 @@ impl CapsaServer {
         mcp_fetch_document(&conn, req).await
     }
 
-    #[tool(
-        description = "Add a document to the ingestion queue. Chunking, embedding, and indexing happen asynchronously in the background."
-    )]
+    #[tool(description = "List document IDs and metadata visible to the caller.")]
+    async fn list_documents(
+        &self,
+        Parameters(req): Parameters<ListDocumentsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_list_documents(&conn, req).await
+    }
+
+    #[tool(description = "List tag and category counts visible to the caller.")]
+    async fn list_tags(
+        &self,
+        Parameters(req): Parameters<ListTagsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_list_tags(&conn, req).await
+    }
+
+    #[tool(description = "Add raw text and metadata to the ingestion queue.")]
     async fn ingest(
         &self,
         Parameters(req): Parameters<IngestRequest>,
     ) -> Result<CallToolResult, McpError> {
         let conn = self.conn.lock().await;
         mcp_ingest(&conn, req).await
+    }
+
+    #[tool(description = "Replace metadata without changing content or embeddings.")]
+    async fn update_metadata(
+        &self,
+        Parameters(req): Parameters<UpdateMetadataRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_update_metadata(&conn, req).await
+    }
+
+    #[tool(description = "Delete a document and its embedding rows.")]
+    async fn delete_document(
+        &self,
+        Parameters(req): Parameters<DeleteDocumentRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.conn.lock().await;
+        mcp_delete_document(&conn, req).await
     }
 }
 
@@ -1371,7 +2328,140 @@ async fn retry_failed() -> Result<()> {
     Ok(())
 }
 
-async fn run_serve(bind: String, rw: bool) -> Result<()> {
+async fn open_vector_admin() -> Result<Option<VectorDatabaseConnection>> {
+    let config = CONFIG.get().expect("Config not initialized");
+    if config.db_path != ":memory:" && !Path::new(&config.db_path).exists() {
+        return Ok(None);
+    }
+    let Some(dim) = VectorDatabase::read_stored_embedding_dim(&config.db_path).await? else {
+        return Ok(None);
+    };
+    let db = VectorDatabase::new(&config.db_path, dim, Executor::parallel()).await?;
+    Ok(Some(db.connect().await?))
+}
+
+async fn list_documents(limit: usize, offset: usize) -> Result<()> {
+    let Some(conn) = open_vector_admin().await? else {
+        println!("No vector database metadata found.");
+        return Ok(());
+    };
+    let docs = conn.list_documents(limit, offset).await?;
+
+    if docs.is_empty() {
+        println!("*** NO DOCUMENTS FOUND ***");
+        return Ok(());
+    }
+
+    for doc in docs {
+        println!("================================================================================");
+        println!("DOCID={:06}", doc.doc_id);
+        println!("================================================================================");
+        print_metadata(&doc.metadata);
+        println!();
+    }
+
+    Ok(())
+}
+
+async fn list_tags() -> Result<()> {
+    let Some(conn) = open_vector_admin().await? else {
+        println!("No vector database metadata found.");
+        return Ok(());
+    };
+    let tags = conn.list_tags().await?;
+
+    if tags.is_empty() {
+        println!("*** NO TAGS FOUND ***");
+        return Ok(());
+    }
+
+    for item in tags {
+        println!("{:>6}  {}", item.count, item.tag);
+    }
+
+    Ok(())
+}
+
+async fn update_document_metadata(doc_id: i64, metadata_json: PathBuf) -> Result<()> {
+    let Some(conn) = open_vector_admin().await? else {
+        anyhow::bail!("No vector database metadata found");
+    };
+    let metadata = read_metadata_json(&metadata_json)?;
+    let updated = conn.update_metadata(doc_id, metadata).await?;
+    if updated {
+        println!("Updated metadata for document {}.", doc_id);
+    } else {
+        println!("Document {} not found.", doc_id);
+    }
+    Ok(())
+}
+
+async fn categorize_document(
+    doc_id: i64,
+    category: Option<String>,
+    tags: Vec<String>,
+) -> Result<()> {
+    let Some(conn) = open_vector_admin().await? else {
+        anyhow::bail!("No vector database metadata found");
+    };
+    let Some(mut metadata) = conn.fetch_metadata(doc_id).await? else {
+        println!("Document {} not found.", doc_id);
+        return Ok(());
+    };
+
+    apply_metadata_options(
+        &mut metadata,
+        None,
+        &MetadataOptions {
+            tags,
+            category,
+            access: None,
+        },
+    )?;
+    let updated = conn.update_metadata(doc_id, metadata).await?;
+    if updated {
+        println!("Categorized document {}.", doc_id);
+    } else {
+        println!("Document {} not found.", doc_id);
+    }
+    Ok(())
+}
+
+async fn delete_document(doc_id: i64) -> Result<()> {
+    let Some(conn) = open_vector_admin().await? else {
+        anyhow::bail!("No vector database metadata found");
+    };
+    let deleted = conn.delete_document(doc_id).await?;
+    if deleted {
+        println!("Deleted document {}.", doc_id);
+    } else {
+        println!("Document {} not found.", doc_id);
+    }
+    Ok(())
+}
+
+async fn run_serve(
+    bind: String,
+    rw: bool,
+    allowed_email_domain: Option<String>,
+    write_token_env: Option<String>,
+    metadata_only: bool,
+) -> Result<()> {
+    let write_token = match write_token_env {
+        Some(name) => Some(
+            std::env::var(&name)
+                .with_context(|| {
+                    format!("--write-token-env was set to {name}, but it is not set")
+                })?,
+        ),
+        None => None,
+    };
+    let _ = MCP_POLICY.set(McpPolicy {
+        allowed_email_domain,
+        write_token,
+        expose_content: !metadata_only,
+    });
+
     println!("================================================================================");
     println!("CAPSA MCP SERVER");
     println!("================================================================================");
@@ -1380,10 +2470,34 @@ async fn run_serve(bind: String, rw: bool) -> Result<()> {
         "MODE......: {}",
         if rw { "READ-WRITE" } else { "READ-ONLY" }
     );
+    if let Some(domain) = mcp_policy().allowed_email_domain.as_deref() {
+        println!("DOMAIN....: {}", domain);
+    }
+    println!(
+        "CONTENT...: {}",
+        if mcp_policy().expose_content {
+            "ENABLED"
+        } else {
+            "METADATA-ONLY"
+        }
+    );
+    println!(
+        "WRITE AUTH: {}",
+        if mcp_policy().write_token.is_some() {
+            "TOKEN"
+        } else {
+            "OFF"
+        }
+    );
     println!();
 
     print!("INITIALIZING DATABASE CONNECTION...");
-    let db = DocumentDatabase::new(CONFIG.get().expect("Config not initialized")).await?;
+    let config = CONFIG.get().expect("Config not initialized");
+    let db = if rw {
+        DocumentDatabase::new(config).await?
+    } else {
+        DocumentDatabase::new_reader(config).await?
+    };
     let conn: CapsaConn = Arc::new(tokio::sync::Mutex::new(db.connect().await?));
     println!(" DONE");
     println!();
@@ -1736,29 +2850,86 @@ async fn main() -> Result<()> {
         Commands::Pdf {
             path,
             metadata_json,
+            tags,
+            category,
+            access,
         } => {
-            add_pdf_document(path, metadata_json).await?;
+            add_pdf_document(path, metadata_json, metadata_options(tags, category, access)).await?;
         }
         Commands::Pptx {
             path,
             metadata_json,
+            tags,
+            category,
+            access,
         } => {
-            add_pptx_document(path, metadata_json).await?;
+            add_pptx_document(path, metadata_json, metadata_options(tags, category, access)).await?;
         }
         Commands::Txt {
             path,
             metadata_json,
+            tags,
+            category,
+            access,
         } => {
-            add_txt_document(path, metadata_json).await?;
+            add_txt_document(path, metadata_json, metadata_options(tags, category, access)).await?;
         }
         Commands::Xls {
             path,
             metadata_json,
+            tags,
+            category,
+            access,
         } => {
-            add_xls_document(path, metadata_json).await?;
+            add_xls_document(path, metadata_json, metadata_options(tags, category, access)).await?;
         }
-        Commands::Yt { id_or_url, lang } => {
-            add_yt_document(id_or_url, lang).await?;
+        Commands::Code {
+            path,
+            metadata_json,
+            tags,
+            category,
+            access,
+        } => {
+            add_code_documents(path, metadata_json, metadata_options(tags, category, access))
+                .await?;
+        }
+        Commands::Url {
+            url,
+            metadata_json,
+            tags,
+            category,
+            access,
+        } => {
+            add_url_document(url, metadata_json, metadata_options(tags, category, access)).await?;
+        }
+        Commands::Meeting {
+            path,
+            title,
+            date,
+            participants,
+            metadata_json,
+            tags,
+            category,
+            access,
+        } => {
+            add_meeting_document(
+                path,
+                title,
+                date,
+                participants,
+                metadata_json,
+                metadata_options(tags, category, access),
+            )
+            .await?;
+        }
+        Commands::Yt {
+            id_or_url,
+            lang,
+            tags,
+            category,
+            access,
+        } => {
+            add_yt_document(id_or_url, lang, metadata_options(tags, category, access)).await?;
         }
         Commands::Ask {
             query,
@@ -1767,8 +2938,43 @@ async fn main() -> Result<()> {
         } => {
             ask_query(query, distance, top_k).await?;
         }
-        Commands::Serve { bind, rw } => {
-            run_serve(bind, rw).await?;
+        Commands::Serve {
+            bind,
+            rw,
+            allowed_email_domain,
+            write_token_env,
+            metadata_only,
+        } => {
+            run_serve(
+                bind,
+                rw,
+                allowed_email_domain,
+                write_token_env,
+                metadata_only,
+            )
+            .await?;
+        }
+        Commands::List { limit, offset } => {
+            list_documents(limit, offset).await?;
+        }
+        Commands::Tags => {
+            list_tags().await?;
+        }
+        Commands::UpdateMetadata {
+            doc_id,
+            metadata_json,
+        } => {
+            update_document_metadata(doc_id, metadata_json).await?;
+        }
+        Commands::Categorize {
+            doc_id,
+            category,
+            tags,
+        } => {
+            categorize_document(doc_id, category, tags).await?;
+        }
+        Commands::Delete { doc_id } => {
+            delete_document(doc_id).await?;
         }
         Commands::Status { verbose } => {
             show_status(verbose).await?;

@@ -483,6 +483,7 @@ dependencies = [
  "lz4_flex",
  "quick-xml 0.37.5",
  "rayon",
+ "reqwest",
  "rmcp",
  "secrecy",
  "serde",

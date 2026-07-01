@@ -113,6 +113,10 @@ docker run -p 9000:80 ghcr.io/huggingface/text-embeddings-inference:cpu-latest \
 **Index documents:**
 ```bash
 capsa pdf paper.pdf
+capsa txt notes.md --tag project-x --category notes
+capsa code ./src --tag code --category backend
+capsa url https://example.com/page --tag web
+capsa meeting transcript.txt --title "Design review" --tag meeting
 capsa yt dQw4w9WgXcQ
 capsa yt --lang es VIDEO_ID
 ```
@@ -122,6 +126,17 @@ capsa yt --lang es VIDEO_ID
 capsa ask "your question here"
 capsa ask -d -k 20 "detailed query"
 ```
+
+**Manage the database:**
+```bash
+capsa list
+capsa tags
+capsa categorize 42 --category api --tag rust
+capsa update-metadata 42 metadata.json
+capsa delete 42
+```
+
+For code storage, URL ingestion, meeting transcript ingestion, MCP privacy, and delete/update behavior, see [`docs/knowledge-system.md`](docs/knowledge-system.md).
 
 ## Examples
 

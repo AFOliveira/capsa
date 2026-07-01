@@ -48,7 +48,7 @@ use crate::error::DatabaseError;
 use crate::error::{CapsaError, EmbeddingError, Result};
 use crate::pipeline::Pipeline;
 use crate::queue::{FailedItem, PipelineStatus, Queue, QueueConnection, queue_db_path};
-use crate::vectordb::{VectorDatabase, VectorDatabaseConnection};
+use crate::vectordb::{DocumentSummary, TagCount, VectorDatabase, VectorDatabaseConnection};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -177,6 +177,39 @@ impl DocumentDatabaseConnection {
         doc_id: DocumentId,
     ) -> Result<Option<(String, serde_json::Value)>> {
         self.vconn.fetch_document(doc_id).await
+    }
+
+    /// Retrieves a document's metadata by ID without decompressing content.
+    pub async fn fetch_metadata(&self, doc_id: DocumentId) -> Result<Option<serde_json::Value>> {
+        self.vconn.fetch_metadata(doc_id).await
+    }
+
+    /// Lists document IDs and metadata without decompressing content.
+    pub async fn list_documents(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentSummary>> {
+        self.vconn.list_documents(limit, offset).await
+    }
+
+    /// Lists tag/category counts derived from document metadata.
+    pub async fn list_tags(&self) -> Result<Vec<TagCount>> {
+        self.vconn.list_tags().await
+    }
+
+    /// Replaces a document's metadata JSON. Content and embeddings are unchanged.
+    pub async fn update_metadata(
+        &self,
+        doc_id: DocumentId,
+        metadata: serde_json::Value,
+    ) -> Result<bool> {
+        self.vconn.update_metadata(doc_id, metadata).await
+    }
+
+    /// Deletes a document and its embedding rows.
+    pub async fn delete_document(&self, doc_id: DocumentId) -> Result<bool> {
+        self.vconn.delete_document(doc_id).await
     }
 
     /// Synchronous insert for tests: embeds and writes directly, bypassing the queue.
