@@ -34,6 +34,8 @@ struct McpPolicy {
     allowed_email_domain: Option<String>,
     write_token: Option<String>,
     expose_content: bool,
+    trusted_auth_header: Option<String>,
+    trust_tool_actor_email: bool,
 }
 
 impl Default for McpPolicy {
@@ -42,22 +44,64 @@ impl Default for McpPolicy {
             allowed_email_domain: None,
             write_token: None,
             expose_content: true,
+            trusted_auth_header: None,
+            trust_tool_actor_email: false,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+struct TrustedAuthHeaderConfig {
+    header_name: axum::http::HeaderName,
+    allowed_email_domain: Option<String>,
+}
+
+tokio::task_local! {
+    static MCP_AUTH_EMAIL: Option<String>;
+}
+
+fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim();
+    if email.is_empty() || !email.contains('@') {
+        return None;
+    }
+    Some(email.to_string())
+}
+
+fn email_matches_domain(email: &str, domain: &str) -> bool {
+    email
+        .rsplit_once('@')
+        .map(|(_, actual)| actual.eq_ignore_ascii_case(domain.trim_start_matches('@')))
+        .unwrap_or(false)
+}
+
 impl McpPolicy {
+    fn normalized_allowed_email_domain(&self) -> Option<&str> {
+        self.allowed_email_domain.as_deref()
+    }
+
+    fn identity_required(&self) -> bool {
+        self.trusted_auth_header.is_some() || self.allowed_email_domain.is_some()
+    }
+
+    fn request_actor_email(&self, tool_actor_email: Option<&str>) -> Option<String> {
+        if self.trusted_auth_header.is_some() {
+            return MCP_AUTH_EMAIL.try_with(|email| email.clone()).ok().flatten();
+        }
+        if self.trust_tool_actor_email {
+            return tool_actor_email.and_then(normalize_email);
+        }
+        None
+    }
+
     fn actor_allowed(&self, actor_email: Option<&str>) -> bool {
-        let Some(domain) = self.allowed_email_domain.as_deref() else {
+        let Some(email) = actor_email.and_then(normalize_email) else {
+            return !self.identity_required();
+        };
+        let Some(domain) = self.normalized_allowed_email_domain() else {
             return true;
         };
-        let Some(email) = actor_email.map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        email
-            .rsplit_once('@')
-            .map(|(_, actual)| actual.eq_ignore_ascii_case(domain.trim_start_matches('@')))
-            .unwrap_or(false)
+        email_matches_domain(&email, domain)
     }
 
     fn read_allowed(&self, metadata: &serde_json::Value, actor_email: Option<&str>) -> bool {
@@ -282,8 +326,20 @@ enum Commands {
         #[arg(long, help = "Enable write access (exposes the ingest MCP tool)")]
         rw: bool,
 
-        #[arg(long, help = "Require MCP actor_email values to be in this email domain")]
+        #[arg(long, help = "Require authenticated MCP users to be in this email domain")]
         allowed_email_domain: Option<String>,
+
+        #[arg(
+            long,
+            help = "Trusted HTTP header containing a verified user email from an auth proxy"
+        )]
+        trusted_auth_header: Option<String>,
+
+        #[arg(
+            long,
+            help = "Trust actor_email fields in MCP tool payloads; unsafe outside local/dev use"
+        )]
+        trust_tool_actor_email: bool,
 
         #[arg(
             long,
@@ -1834,7 +1890,7 @@ struct SearchRequest {
     query: String,
     /// Number of results to return (default: 5)
     top_k: Option<usize>,
-    /// Optional caller email used for metadata access policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
 }
 
@@ -1842,7 +1898,7 @@ struct SearchRequest {
 struct FetchDocumentRequest {
     /// Document ID as returned by the search tool
     doc_id: i64,
-    /// Optional caller email used for metadata access policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
 }
 
@@ -1853,7 +1909,7 @@ struct IngestRequest {
     /// Document metadata as a JSON object. All fields are optional and free-form.
     /// Common fields: "title", "author", "source", "url", "date", "language".
     metadata: serde_json::Value,
-    /// Optional caller email used for write policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
     /// Optional token required when the server is started with --write-token-env
     write_token: Option<String>,
@@ -1865,7 +1921,7 @@ struct ListDocumentsRequest {
     limit: Option<usize>,
     /// Offset into the document list
     offset: Option<usize>,
-    /// Optional caller email used for metadata access policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
 }
 
@@ -1875,7 +1931,7 @@ struct UpdateMetadataRequest {
     doc_id: i64,
     /// Replacement metadata object
     metadata: serde_json::Value,
-    /// Optional caller email used for write policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
     /// Optional token required when the server is started with --write-token-env
     write_token: Option<String>,
@@ -1885,7 +1941,7 @@ struct UpdateMetadataRequest {
 struct DeleteDocumentRequest {
     /// Document ID to delete
     doc_id: i64,
-    /// Optional caller email used for write policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
     /// Optional token required when the server is started with --write-token-env
     write_token: Option<String>,
@@ -1893,7 +1949,7 @@ struct DeleteDocumentRequest {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct ListTagsRequest {
-    /// Optional caller email used for metadata access policy checks
+    /// Deprecated: ignored unless the server is started with --trust-tool-actor-email
     actor_email: Option<String>,
 }
 
@@ -1907,11 +1963,63 @@ fn mcp_permission_error(message: &str) -> McpError {
     McpError::internal_error(message.to_string(), None)
 }
 
+async fn require_trusted_auth_header(
+    axum::extract::State(auth): axum::extract::State<TrustedAuthHeaderConfig>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+    let Some(value) = request.headers().get(&auth.header_name) else {
+        return Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            format!("missing trusted auth header: {}", auth.header_name),
+        ));
+    };
+    let raw_email = value.to_str().map_err(|_| {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            format!("trusted auth header is not valid UTF-8: {}", auth.header_name),
+        )
+    })?;
+    let Some(email) = normalize_email(raw_email) else {
+        return Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            format!("trusted auth header is not a valid email: {}", auth.header_name),
+        ));
+    };
+
+    if let Some(domain) = auth.allowed_email_domain.as_deref() {
+        if !email_matches_domain(&email, domain) {
+            return Err((
+                axum::http::StatusCode::FORBIDDEN,
+                "email domain is not allowed".to_string(),
+            ));
+        }
+    }
+
+    MCP_AUTH_EMAIL
+        .scope(Some(email), async move { Ok(next.run(request).await) })
+        .await
+}
+
+fn add_trusted_auth_layer(
+    router: Router,
+    auth: Option<TrustedAuthHeaderConfig>,
+) -> Router {
+    match auth {
+        Some(auth) => router.layer(axum::middleware::from_fn_with_state(
+            auth,
+            require_trusted_auth_header,
+        )),
+        None => router,
+    }
+}
+
 async fn mcp_search(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: SearchRequest,
 ) -> Result<CallToolResult, McpError> {
     let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
     let results = conn
         .search_topk_with_distance(&req.query, req.top_k.unwrap_or(5))
         .await
@@ -1921,7 +2029,7 @@ async fn mcp_search(
     let mut formatted = Vec::new();
 
     for (doc_id, metadata, distance, chunk_start, chunk_end) in &results {
-        if !policy.read_allowed(metadata, req.actor_email.as_deref()) {
+        if !policy.read_allowed(metadata, actor_email.as_deref()) {
             continue;
         }
         if policy.expose_content && !doc_cache.contains_key(doc_id) {
@@ -1958,13 +2066,14 @@ async fn mcp_fetch_document(
     req: FetchDocumentRequest,
 ) -> Result<CallToolResult, McpError> {
     let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
     match conn
         .fetch_document(req.doc_id)
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
     {
         Some((content, metadata)) => {
-            if !policy.read_allowed(&metadata, req.actor_email.as_deref()) {
+            if !policy.read_allowed(&metadata, actor_email.as_deref()) {
                 return Err(mcp_permission_error("document access denied"));
             }
             if !policy.expose_content {
@@ -1994,7 +2103,9 @@ async fn mcp_ingest(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: IngestRequest,
 ) -> Result<CallToolResult, McpError> {
-    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+    let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
+    if !policy.write_allowed(actor_email.as_deref(), req.write_token.as_deref()) {
         return Err(mcp_permission_error("write access denied"));
     }
     conn.insert(req.metadata, &req.text)
@@ -2010,6 +2121,7 @@ async fn mcp_list_documents(
     req: ListDocumentsRequest,
 ) -> Result<CallToolResult, McpError> {
     let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
     let limit = req.limit.unwrap_or(50).min(500);
     let offset = req.offset.unwrap_or(0);
     let docs = conn
@@ -2018,7 +2130,7 @@ async fn mcp_list_documents(
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     let docs: Vec<_> = docs
         .into_iter()
-        .filter(|doc| policy.read_allowed(&doc.metadata, req.actor_email.as_deref()))
+        .filter(|doc| policy.read_allowed(&doc.metadata, actor_email.as_deref()))
         .map(|doc| json!({ "doc_id": doc.doc_id, "metadata": doc.metadata }))
         .collect();
     Ok(CallToolResult::success(vec![Content::text(
@@ -2031,13 +2143,14 @@ async fn mcp_list_tags(
     req: ListTagsRequest,
 ) -> Result<CallToolResult, McpError> {
     let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
     let docs = conn
         .list_documents(10_000, 0)
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for doc in docs {
-        if !policy.read_allowed(&doc.metadata, req.actor_email.as_deref()) {
+        if !policy.read_allowed(&doc.metadata, actor_email.as_deref()) {
             continue;
         }
         if let Some(tags) = doc.metadata.get("tags").and_then(serde_json::Value::as_array) {
@@ -2068,7 +2181,9 @@ async fn mcp_update_metadata(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: UpdateMetadataRequest,
 ) -> Result<CallToolResult, McpError> {
-    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+    let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
+    if !policy.write_allowed(actor_email.as_deref(), req.write_token.as_deref()) {
         return Err(mcp_permission_error("write access denied"));
     }
     let updated = conn
@@ -2084,7 +2199,9 @@ async fn mcp_delete_document(
     conn: &capsa::documentdb::DocumentDatabaseConnection,
     req: DeleteDocumentRequest,
 ) -> Result<CallToolResult, McpError> {
-    if !mcp_policy().write_allowed(req.actor_email.as_deref(), req.write_token.as_deref()) {
+    let policy = mcp_policy();
+    let actor_email = policy.request_actor_email(req.actor_email.as_deref());
+    if !policy.write_allowed(actor_email.as_deref(), req.write_token.as_deref()) {
         return Err(mcp_permission_error("write access denied"));
     }
     let deleted = conn
@@ -2444,9 +2561,28 @@ async fn run_serve(
     bind: String,
     rw: bool,
     allowed_email_domain: Option<String>,
+    trusted_auth_header: Option<String>,
+    trust_tool_actor_email: bool,
     write_token_env: Option<String>,
     metadata_only: bool,
 ) -> Result<()> {
+    let allowed_email_domain = allowed_email_domain
+        .map(|domain| domain.trim().trim_start_matches('@').to_string())
+        .filter(|domain| !domain.is_empty());
+    let trusted_auth_header = trusted_auth_header
+        .map(|header| header.trim().to_string())
+        .filter(|header| !header.is_empty());
+    let trusted_auth = trusted_auth_header
+        .as_deref()
+        .map(|header| {
+            let header_name = axum::http::HeaderName::from_bytes(header.as_bytes())
+                .with_context(|| format!("Invalid --trusted-auth-header value: {header}"))?;
+            Ok::<_, anyhow::Error>(TrustedAuthHeaderConfig {
+                header_name,
+                allowed_email_domain: allowed_email_domain.clone(),
+            })
+        })
+        .transpose()?;
     let write_token = match write_token_env {
         Some(name) => Some(
             std::env::var(&name)
@@ -2460,6 +2596,8 @@ async fn run_serve(
         allowed_email_domain,
         write_token,
         expose_content: !metadata_only,
+        trusted_auth_header,
+        trust_tool_actor_email,
     });
 
     println!("================================================================================");
@@ -2473,6 +2611,16 @@ async fn run_serve(
     if let Some(domain) = mcp_policy().allowed_email_domain.as_deref() {
         println!("DOMAIN....: {}", domain);
     }
+    println!(
+        "AUTH......: {}",
+        match mcp_policy().trusted_auth_header.as_deref() {
+            Some(header) => format!("TRUSTED HEADER {}", header),
+            None if mcp_policy().trust_tool_actor_email => {
+                "TOOL actor_email (UNSAFE DEV MODE)".to_string()
+            }
+            None => "OPEN/LOCAL".to_string(),
+        }
+    );
     println!(
         "CONTENT...: {}",
         if mcp_policy().expose_content {
@@ -2532,11 +2680,15 @@ async fn run_serve(
             LocalSessionManager::default().into(),
             server_config,
         );
-        axum::serve(
-            listener,
+        let router = add_trusted_auth_layer(
             Router::new()
                 .fallback_service(service)
                 .layer(tower_http::trace::TraceLayer::new_for_http()),
+            trusted_auth.clone(),
+        );
+        axum::serve(
+            listener,
+            router,
         )
         .with_graceful_shutdown(shutdown)
         .await?;
@@ -2549,11 +2701,15 @@ async fn run_serve(
             LocalSessionManager::default().into(),
             server_config,
         );
-        axum::serve(
-            listener,
+        let router = add_trusted_auth_layer(
             Router::new()
                 .fallback_service(service)
                 .layer(tower_http::trace::TraceLayer::new_for_http()),
+            trusted_auth,
+        );
+        axum::serve(
+            listener,
+            router,
         )
         .with_graceful_shutdown(shutdown)
         .await?;
@@ -2942,6 +3098,8 @@ async fn main() -> Result<()> {
             bind,
             rw,
             allowed_email_domain,
+            trusted_auth_header,
+            trust_tool_actor_email,
             write_token_env,
             metadata_only,
         } => {
@@ -2949,6 +3107,8 @@ async fn main() -> Result<()> {
                 bind,
                 rw,
                 allowed_email_domain,
+                trusted_auth_header,
+                trust_tool_actor_email,
                 write_token_env,
                 metadata_only,
             )

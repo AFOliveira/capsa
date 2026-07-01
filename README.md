@@ -136,6 +136,15 @@ capsa update-metadata 42 metadata.json
 capsa delete 42
 ```
 
+**Serve MCP behind a Google/OIDC auth proxy:**
+```bash
+CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
+capsa serve --rw \
+  --trusted-auth-header X-Auth-Request-Email \
+  --allowed-email-domain nekko.ai \
+  --write-token-env CAPSA_WRITE_TOKEN
+```
+
 For code storage, URL ingestion, meeting transcript ingestion, MCP privacy, and delete/update behavior, see [`docs/knowledge-system.md`](docs/knowledge-system.md).
 
 ## Examples

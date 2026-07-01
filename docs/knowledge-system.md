@@ -124,10 +124,25 @@ Read-write server:
 ```bash
 CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
 capsa --db-path knowledge.db serve --rw \
-  --allowed-email-domain example.com \
   --write-token-env CAPSA_WRITE_TOKEN \
   --bind 127.0.0.1:10080
 ```
+
+Google/OIDC behind an auth proxy:
+
+```bash
+CAPSA_WRITE_TOKEN="$(openssl rand -hex 32)" \
+capsa --db-path knowledge.db serve --rw \
+  --trusted-auth-header X-Auth-Request-Email \
+  --allowed-email-domain nekko.ai \
+  --write-token-env CAPSA_WRITE_TOKEN \
+  --bind 127.0.0.1:10080
+```
+
+In this mode an upstream proxy such as oauth2-proxy verifies Google login with
+`openid email profile`, enforces the Google Workspace domain, and injects the
+verified email header. Capsa never receives OAuth access tokens or refresh
+tokens, and MCP tool payloads do not need to include an email.
 
 Metadata-only MCP:
 
@@ -143,11 +158,13 @@ MCP tools:
 MCP privacy policy:
 
 - `access: "public"` is visible to everyone.
-- `access: "company"` and `access: "private"` require `actor_email` to match `--allowed-email-domain`.
+- `access: "company"` and `access: "private"` require an authenticated email matching `--allowed-email-domain`.
+- `--trusted-auth-header` makes that email come from a trusted HTTP header set by an auth proxy.
+- Tool-supplied `actor_email` is ignored by default. `--trust-tool-actor-email` exists only for unsafe local/dev testing.
 - Write tools also require `write_token` when `--write-token-env` is configured.
 - `--metadata-only` hides matched chunks and full content from MCP responses.
 
-Keep MCP bound to localhost unless you put it behind TLS and real authentication.
+Keep MCP bound to localhost unless you put it behind TLS and real authentication. Only trust `--trusted-auth-header` when clients cannot bypass the auth proxy and set that header themselves.
 
 ## Google Publish
 
